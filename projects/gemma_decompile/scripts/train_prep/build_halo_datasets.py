@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from prompts.decompile import build_decompile_messages, build_user_prompt
-from scripts.eval_baseline.evaluate import load_jsonl_dataset
 from verifier.models import VerificationTask, VerifierConfig
 from verifier.verifier import CVerifier
+
+from scripts.eval_baseline.evaluate import load_jsonl_dataset
 
 from .endpoint import validate_open_weight_model
 from .generate_rollouts import format_clean_fenced_c, has_thought_markers
@@ -169,7 +170,7 @@ def _save_hf_dataset_dict(
     if not train_rows or not val_rows:
         return False
     try:
-        from datasets import Dataset, DatasetDict
+        from datasets import Dataset, DatasetDict  # noqa: PLC0415
     except ImportError:
         if required:
             raise ImportError(
@@ -818,7 +819,7 @@ def main(argv: list[str] | None = None) -> int:
         compile_timeout_s=args.compile_timeout,
         run_timeout_s=args.run_timeout,
     )
-    print(
+    print(  # noqa: T201
         f"Built Halo datasets in {args.output_dir}: "
         f"SFT={summary['sft']['total_rows']} "
         f"(fallback_ratio={summary['sft']['fallback_ratio']:.4f}), "

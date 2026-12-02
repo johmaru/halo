@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 import secrets
@@ -121,12 +122,10 @@ def terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
         return
 
     if os.name == "posix":
-        try:
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
     else:
-        try:
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 stdout=subprocess.DEVNULL,
@@ -134,18 +133,12 @@ def terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
                 check=False,
                 timeout=3.0,
             )
-        except (OSError, subprocess.SubprocessError):
-            pass
         if proc.poll() is None:
-            try:
+            with contextlib.suppress(OSError):
                 proc.kill()
-            except OSError:
-                pass
 
-    try:
+    with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        pass
 
 
 def parse_harness_output(
@@ -241,7 +234,7 @@ def _make_posix_rlimit_preexec(config: VerifierConfig) -> Callable[[], None] | N
     if os.name != "posix":
         return None
 
-    import resource  # POSIX-only module
+    import resource  # POSIX-only module  # noqa: PLC0415
 
     cpu_limit = max(1, math.ceil(config.run_timeout_s) + 1)
     fsize_limit = 64 * 1024 * 1024
@@ -280,7 +273,7 @@ def _disable_windows_wer_dialogs() -> None:
     with _WER_LOCK:
         if _WER_DISABLED:
             return
-        import ctypes
+        import ctypes  # noqa: PLC0415
 
         try:
             kernel32 = ctypes.windll.kernel32
@@ -360,10 +353,7 @@ def run_compiled_binary(
         parsed.malformed or not parsed.complete
     )
     aborted = timed_out or crashed or parsed.malformed or not parsed.complete
-    if aborted and config.zero_functional_score_on_abort:
-        passed_cases = 0
-    else:
-        passed_cases = parsed.passed_cases
+    passed_cases = 0 if aborted and config.zero_functional_score_on_abort else parsed.passed_cases
 
     return RunResult(
         passed_cases=passed_cases,

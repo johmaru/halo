@@ -9,8 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-from scripts.eval_baseline.evaluate import main as evaluate_main
+from scripts.eval_baseline.evaluate import (
+    load_eval_dataset,
+    parse_hub_dataset_spec,
+)
+from scripts.eval_baseline.evaluate import (
+    main as evaluate_main,
+)
 from scripts.eval_baseline.metrics import render_markdown_report
 from scripts.eval_baseline.openai_client import (
     OpenAIChatConfig,
@@ -167,9 +172,9 @@ def test_openai_sse_streaming_and_token_provider_refresh() -> None:
     assert captured_requests[-1]["reasoning_effort"] == "medium"
     assert out.prompt_tokens == 111
     assert out.completion_tokens == 22
-    assert "<|channel>thought\nanalyzing \n<channel|>\n```c\nint ok(void) { return 1; }\n```" == (
+    assert (
         out.raw_response_text
-    )
+    ) == "<|channel>thought\nanalyzing \n<channel|>\n```c\nint ok(void) { return 1; }\n```"
 
 
 def test_evaluate_raw_ghidra_and_reference_modes(tmp_path: Path) -> None:
@@ -540,3 +545,40 @@ def test_run_suite_standard_and_hard_with_mock_server(tmp_path: Path) -> None:
     summary_text = summary_md.read_text(encoding="utf-8")
     assert "Standard (O2)" in summary_text
     assert "Hard (O2)" in summary_text
+
+
+def test_parse_and_load_hub_eval_dataset(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert parse_hub_dataset_spec("johmaru/gemma-decompile-eval:standard") == (
+        "johmaru/gemma-decompile-eval",
+        "standard",
+        "test",
+    )
+    assert parse_hub_dataset_spec("johmaru/gemma-decompile-eval:hard@validation") == (
+        "johmaru/gemma-decompile-eval",
+        "hard",
+        "validation",
+    )
+    assert parse_hub_dataset_spec(
+        "johmaru/gemma-decompile-eval",
+        config="hard",
+        split="test",
+    ) == ("johmaru/gemma-decompile-eval", "hard", "test")
+
+    captured: dict[str, Any] = {}
+
+    class _FakeDataset(list):
+        def select(self, indices: Any) -> list[dict[str, Any]]:
+            return [self[i] for i in indices]
+
+    def _fake_load_dataset(repo_id: str, config_name: str | None = None, *, split: str = "test"):
+        captured["call"] = (repo_id, config_name, split)
+        return _FakeDataset([{"func_id": "f1"}, {"func_id": "f2"}, {"func_id": "f3"}])
+
+    import sys  # noqa: PLC0415
+    import types  # noqa: PLC0415
+
+    fake_mod = types.SimpleNamespace(load_dataset=_fake_load_dataset)
+    monkeypatch.setitem(sys.modules, "datasets", fake_mod)
+    rows = load_eval_dataset("johmaru/gemma-decompile-eval:standard", limit=2)
+    assert captured["call"] == ("johmaru/gemma-decompile-eval", "standard", "test")
+    assert [r["func_id"] for r in rows] == ["f1", "f2"]

@@ -41,13 +41,14 @@ def main() -> None:
     """Register ``hybrid_decompile`` and run Halo's Environmental GRPO entrypoint."""
     _ensure_import_paths()
 
+    from halo_env.decompile_env import DecompileEnvironment  # noqa: PLC0415
+
     import scripts.training.grpo.environmental as halo_env_script  # noqa: PLC0415
     from halo.entrypoints.script import with_distributed_teardown  # noqa: PLC0415
     from halo.environments.registry import register_environment  # noqa: PLC0415
     from halo.trainers.grpo.environmental.trainer import (  # noqa: PLC0415
         DistributedAsyncEnvironmentalGRPOTrainer,
     )
-    from halo_env.decompile_env import DecompileEnvironment  # noqa: PLC0415
 
     register_environment("hybrid_decompile", lambda cfg: DecompileEnvironment(**cfg), override=True)
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from verifier.models import VerifierConfig
 from verifier.safety import check_safety
 

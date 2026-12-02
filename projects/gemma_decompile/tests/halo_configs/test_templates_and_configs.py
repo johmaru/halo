@@ -9,8 +9,18 @@ from typing import Any
 import jinja2
 import pytest
 import yaml
-
 from scripts.train.merge_sft_lora import build_merge_command, verify_merged_checkpoint
+from scripts.train.modal_halo import (
+    HALO_HOPPER_IMAGE,
+    HALO_VLLM_IMAGE,
+    HF_SECRET_NAME,
+    VOLUME_MOUNT,
+    build_merge_lora_command,
+    build_offline_grpo_command,
+    build_sft_command,
+    build_student_rollout_command,
+    build_vllm_serve_command,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 HALO_ROOT = Path(__file__).resolve().parents[4]
@@ -126,9 +136,16 @@ def test_gemma4_toggle_template_assistant_marker_and_tool_response() -> None:
 def test_all_halo_configs_share_reproducibility_and_sdpa_invariants(filename: str) -> None:
     raw_text, cfg = _load_yaml(filename)
     assert cfg.get("attn_implementation") == "sdpa"
+    assert cfg.get("report_to") == "none"
     assert "test_size" not in cfg, "Never set test_size; datasets are pre-split by func_id"
     assert cfg.get("padding_free") is not True
     assert cfg.get("text_only_model") is not True
+    if filename.startswith("sft_"):
+        assert cfg["dataset"] == "johmaru/gemma-decompile-halo:sft"
+    elif filename.startswith("offline_grpo_"):
+        assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo"
+    elif filename.startswith("env_grpo_"):
+        assert cfg["dataset"] == "johmaru/gemma-decompile-halo:env_grpo"
     assert not any(
         bad in raw_text for bad in ("C:\\", "C:/Users", "/Users/", "/home/")
     ), f"{filename} must not hardcode OS paths"
@@ -295,3 +312,43 @@ def test_env_grpo_config_thinking_off_and_rollout_budget_contract() -> None:
     assert cfg["use_chunked_grpo_logprobs"] is True
     assert cfg["drop_degenerate_groups"] is True
     assert cfg["scale_rewards"] == "batch"
+
+
+def test_modal_halo_launcher_commands_and_constants() -> None:
+    assert HALO_HOPPER_IMAGE == "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
+    assert HALO_VLLM_IMAGE == "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
+    assert VOLUME_MOUNT == "/mnt/halo"
+    assert HF_SECRET_NAME == "huggingface-secret"
+
+    smoke_cmd = build_sft_command(
+        mode="lora",
+        output_dir="/mnt/halo/checkpoints/smoke",
+        max_steps=3,
+        overwrite_output_dir=True,
+    )
+    assert smoke_cmd[:3] == ["torchrun", "--nproc_per_node=1", "scripts/training/sft.py"]
+    assert "--max_steps=3" in smoke_cmd
+    assert "--report_to=none" in smoke_cmd
+    assert "--overwrite_output_dir=true" in smoke_cmd
+
+    merge_cmd = build_merge_lora_command(adapter_dir="/mnt/halo/checkpoints/sft-lora")
+    assert "--adapter-dir" in merge_cmd
+    assert "--halo-dir" in merge_cmd and "/workspace" in merge_cmd
+
+    vllm_cmd = build_vllm_serve_command(
+        model_dir="/mnt/halo/checkpoints/sft-gemma4-e4b-merged",
+        served_model_name="gemma-4-e4b-sft-merged",
+    )
+    assert vllm_cmd[:2] == ["vllm", "serve"]
+    assert "--chat-template" in vllm_cmd
+
+    rollout_cmd = build_student_rollout_command(
+        tasks_path="/mnt/halo/data/tasks.jsonl",
+        n_samples=6,
+    )
+    assert "--mode" in rollout_cmd and "student" in rollout_cmd
+    assert "--student-n-samples" in rollout_cmd and "6" in rollout_cmd
+
+    offline_cmd = build_offline_grpo_command(model_dir="/mnt/halo/checkpoints/sft-gemma4-e4b-merged")
+    assert offline_cmd[:3] == ["torchrun", "--nproc_per_node=1", "scripts/training/grpo/offline.py"]
+    assert "--report_to=none" in offline_cmd

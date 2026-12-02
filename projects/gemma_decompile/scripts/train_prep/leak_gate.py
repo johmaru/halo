@@ -9,13 +9,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from verifier.extractor import strip_c_comments
+
 from scripts.offline_prep.manifest import (
     check_holdout_contamination_many,
     load_manifest,
     normalize_c_for_hash,
     sha256_text,
 )
-from verifier.extractor import strip_c_comments
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,8 +82,8 @@ def _load_holdout_alpha_hashes() -> set[str]:
     """Compute alpha-normalized hashes across all 72 standard + 24 hard holdout seeds."""
     alpha_hashes: set[str] = set()
     try:
-        from scripts.offline_prep.hard_holdout_seeds import HARD_HOLDOUT_FUNCTIONS
-        from scripts.offline_prep.holdout_seeds import EVAL_HOLDOUT_FUNCTIONS
+        from scripts.offline_prep.hard_holdout_seeds import HARD_HOLDOUT_FUNCTIONS  # noqa: PLC0415
+        from scripts.offline_prep.holdout_seeds import EVAL_HOLDOUT_FUNCTIONS  # noqa: PLC0415
     except ImportError:
         return alpha_hashes
 
@@ -216,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest_paths=args.manifests,
         check_internal_dups=not args.allow_internal_dups,
     )
-    print(
+    print(  # noqa: T201
         f"Leak gate PASSED: {len(rows)} rows clean against "
         f"{gate.total_holdout_functions} holdout functions."
     )

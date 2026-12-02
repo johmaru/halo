@@ -159,21 +159,21 @@ def decompile_elf_batch(
     _ensure_java_home()
 
     # Import pyghidra lazily so verifier and ELF compilation remain completely JVM-free.
-    import pyghidra  # type: ignore[import-not-found]
+    import pyghidra  # type: ignore[import-not-found]  # noqa: PLC0415
 
     if not pyghidra.started():
         pyghidra.start(install_dir=install_dir)
 
-    from ghidra.app.decompiler import DecompInterface  # type: ignore[import-not-found]
-    from ghidra.base.project import GhidraProject  # type: ignore[import-not-found]
-    from ghidra.program.flatapi import FlatProgramAPI  # type: ignore[import-not-found]
-    from ghidra.program.model.lang import (  # type: ignore[import-not-found]
+    from ghidra.app.decompiler import DecompInterface  # type: ignore[import-not-found]  # noqa: PLC0415
+    from ghidra.base.project import GhidraProject  # type: ignore[import-not-found]  # noqa: PLC0415
+    from ghidra.program.flatapi import FlatProgramAPI  # type: ignore[import-not-found]  # noqa: PLC0415
+    from ghidra.program.model.lang import (  # type: ignore[import-not-found]  # noqa: PLC0415
         CompilerSpecID,
         LanguageID,
     )
-    from ghidra.program.util import DefaultLanguageService  # type: ignore[import-not-found]
-    from ghidra.util.task import TaskMonitor  # type: ignore[import-not-found]
-    from java.io import File  # type: ignore[import-not-found]
+    from ghidra.program.util import DefaultLanguageService  # type: ignore[import-not-found]  # noqa: PLC0415
+    from ghidra.util.task import TaskMonitor  # type: ignore[import-not-found]  # noqa: PLC0415
+    from java.io import File  # type: ignore[import-not-found]  # noqa: PLC0415
 
     lang_service = DefaultLanguageService.getLanguageService()
     language = lang_service.getLanguage(LanguageID(_DEFAULT_LANGUAGE_ID))

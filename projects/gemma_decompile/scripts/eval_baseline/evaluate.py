@@ -35,6 +35,50 @@ def load_jsonl_dataset(path: Path, *, limit: int | None = None) -> list[dict[str
     return rows
 
 
+def parse_hub_dataset_spec(
+    source: str,
+    *,
+    config: str | None = None,
+    split: str = "test",
+) -> tuple[str, str | None, str]:
+    """Parse ``org/repo[:config][@split]`` with explicit CLI overrides taking precedence."""
+    spec = source.strip()
+    parsed_split = split
+    if "@" in spec:
+        spec, parsed_split = spec.rsplit("@", 1)
+    parsed_config: str | None = None
+    if ":" in spec:
+        spec, parsed_config = spec.rsplit(":", 1)
+    return spec, (config or parsed_config or None), (parsed_split or "test")
+
+
+def load_eval_dataset(
+    source: str | Path,
+    *,
+    config: str | None = None,
+    split: str = "test",
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load evaluation rows from either a local JSONL file or a Hugging Face Hub dataset."""
+    source_path = Path(source)
+    if source_path.is_file():
+        return load_jsonl_dataset(source_path, limit=limit)
+    if isinstance(source, Path) or source_path.suffix.lower() == ".jsonl":
+        raise FileNotFoundError(f"Evaluation JSONL dataset not found: {source}")
+
+    repo_id, resolved_config, resolved_split = parse_hub_dataset_spec(
+        str(source),
+        config=config,
+        split=split,
+    )
+    from datasets import load_dataset  # noqa: PLC0415
+
+    ds = load_dataset(repo_id, resolved_config, split=resolved_split)
+    if limit is not None:
+        ds = ds.select(range(min(limit, len(ds))))
+    return [dict(row) for row in ds]
+
+
 def _infer_symbol_name(row: dict[str, Any]) -> str:
     """Resolve target symbol name from dataset row metadata."""
     sym = row.get("symbol_name") or row.get("func_id") or ""
@@ -371,7 +415,27 @@ def build_parser() -> argparse.ArgumentParser:
             "the decompilation holdout dataset."
         ),
     )
-    parser.add_argument("--dataset", required=True, type=Path, help="Input JSONL dataset path.")
+    parser.add_argument(
+        "--dataset",
+        required=True,
+        type=str,
+        help=(
+            "Input local JSONL path or Hugging Face Hub dataset spec "
+            "(e.g. 'johmaru/gemma-decompile-eval:standard' or 'johmaru/gemma-decompile-eval:hard')."
+        ),
+    )
+    parser.add_argument(
+        "--dataset-config",
+        type=str,
+        default=None,
+        help="Optional HF Hub dataset config name (e.g. 'standard' or 'hard'), overriding ':config'.",
+    )
+    parser.add_argument(
+        "--dataset-split",
+        type=str,
+        default="test",
+        help="HF Hub dataset split to load when --dataset is a Hub repo (default: test).",
+    )
     parser.add_argument(
         "--mode",
         required=True,
@@ -410,6 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Environment variable holding API key (falls back to EMPTY for local servers).",
     )
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
+    parser.add_argument("--seed", type=int, default=None, help="Optional sampling seed forwarded to the API.")
     parser.add_argument("--top-p", type=float, default=None, help="Optional nucleus top_p.")
     parser.add_argument("--top-k", type=int, default=None, help="Optional top_k sampling.")
     parser.add_argument("--max-tokens", type=int, default=2048, help="Max generation tokens.")
@@ -437,7 +502,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for baseline evaluation."""
     args = build_parser().parse_args(argv)
-    rows = load_jsonl_dataset(args.dataset, limit=None if args.opt_level else args.limit)
+    rows = load_eval_dataset(
+        args.dataset,
+        config=args.dataset_config,
+        split=args.dataset_split,
+        limit=None if args.opt_level else args.limit,
+    )
     if args.opt_level:
         allowed_opts = set(args.opt_level)
         rows = [row for row in rows if str(row.get("opt_level", "")) in allowed_opts]
@@ -458,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
             extra_body["top_p"] = args.top_p
         if args.top_k is not None:
             extra_body["top_k"] = args.top_k
+        if args.seed is not None:
+            extra_body["seed"] = args.seed
         api_key = os.environ.get(args.api_key_env, "").strip() or "EMPTY"
         openai_cfg = OpenAIChatConfig(
             base_url=args.base_url,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from verifier.models import VerificationTask, VerifierConfig
 from verifier.runner import build_restricted_env, parse_harness_output
 from verifier.verifier import CVerifier

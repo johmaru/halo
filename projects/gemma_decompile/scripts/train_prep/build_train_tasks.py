@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from prompts.decompile import build_user_prompt
+
 from scripts.eval_baseline.evaluate import load_jsonl_dataset
 from scripts.offline_prep.build_dataset import build_seed_dataset
 from scripts.offline_prep.compile_elf import ELF_TARGET
@@ -362,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         rejected_output_path=args.rejected_output,
     )
     dropped = len(stats["dropped_unrecoverable_jumptable_func_ids"])
-    print(
+    print(  # noqa: T201
         f"Wrote {len(records)} training tasks to {args.output} "
         f"(holdout checked={stats['holdout_functions_checked']}, "
         f"est_max_prompt_tokens={stats['estimated_max_prompt_tokens']}, "

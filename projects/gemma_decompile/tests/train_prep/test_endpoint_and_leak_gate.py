@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from scripts.offline_prep.compile_elf import CompiledElfArtifact
 from scripts.offline_prep.hard_holdout_seeds import HARD_HOLDOUT_FUNCTIONS
 from scripts.offline_prep.holdout_seeds import EVAL_HOLDOUT_FUNCTIONS
@@ -35,6 +34,11 @@ from scripts.train_prep.leak_gate import (
     validate_c11_prompt_compliance,
 )
 from scripts.train_prep.synthesize_seeds import build_synthesis_prompt, validate_candidate_seed
+from scripts.train_prep.upload_hf_datasets import (
+    merge_frontmatter_and_body,
+    render_eval_dataset_card,
+    render_train_dataset_card,
+)
 from verifier.verifier import CVerifier
 
 
@@ -539,3 +543,29 @@ def test_state_machine_allows_indirect_jmp_at_elf_gate_and_filters_post_ghidra(
     updated_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert updated_manifest["num_functions"] == 1
     assert updated_manifest["teacher_model"] == "google/gemma-4-26b-a4b-it-maas"
+
+
+def test_upload_hf_dataset_cards_and_frontmatter_merge() -> None:
+    train_card = render_train_dataset_card(
+        repo_id="johmaru/gemma-decompile-halo",
+        config_stats={"sft": {"train": 572, "test": 76}, "env_grpo": {"train": 828, "test": 93}},
+    )
+    assert "White Circle Halo Competition" in train_card
+    assert "`ft-gemma`" in train_card
+    assert "`572`" in train_card and "`828`" in train_card
+    assert "96 holdout functions" in train_card
+
+    eval_card = render_eval_dataset_card(
+        repo_id="johmaru/gemma-decompile-eval",
+        eval_stats={
+            "standard": {"rows": 216, "unique_funcs": 72, "opt_levels": ["O1", "O2", "O3"]},
+            "hard": {"rows": 24, "unique_funcs": 24, "opt_levels": ["O3"]},
+        },
+    )
+    assert "White Circle Halo Competition" in eval_card
+    assert "`216`" in eval_card and "`24`" in eval_card
+
+    existing = "---\nconfigs:\n- config_name: sft\n---\n\n# Old body\n"
+    merged = merge_frontmatter_and_body(existing, train_card)
+    assert merged.startswith("---\nconfigs:\n- config_name: sft\n---\n\n# johmaru/gemma-decompile-halo")
+    assert "# Old body" not in merged

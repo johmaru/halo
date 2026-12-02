@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         keep_binaries_dir=args.keep_binaries_dir,
         decompile_timeout_s=args.timeout,
     )
-    print(
+    print(  # noqa: T201
         f"Wrote {len(records)} holdout records to {args.output} "
         f"and manifest ({manifest['num_functions']} functions) to {args.manifest}"
     )

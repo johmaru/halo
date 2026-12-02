@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 
 import pytest
-
 from scripts.offline_prep.build_dataset import build_seed_dataset
 from scripts.offline_prep.seed_catalog import SEED_FUNCTIONS
 from verifier.models import VerificationTask

@@ -153,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         keep_binaries_dir=args.keep_binaries_dir,
         decompile_timeout_s=args.timeout,
     )
-    print(f"Wrote {len(records)} records to {args.output}")
+    print(f"Wrote {len(records)} records to {args.output}")  # noqa: T201
     return 0
 
 

@@ -155,14 +155,14 @@ def main(argv: list[str] | None = None) -> int:
         fp32_norms=args.fp32_norms,
     )
     if args.dry_run:
-        print("DRY-RUN command:", " ".join(cmd))
+        print("DRY-RUN command:", " ".join(cmd))  # noqa: T201
         return 0
 
     if not args.adapter_dir.is_dir():
         raise FileNotFoundError(f"Adapter directory not found: {args.adapter_dir}")
     subprocess.run(cmd, env=env, check=True)
     verify_merged_checkpoint(args.output_dir)
-    print(f"Verified standalone merged checkpoint at: {args.output_dir}")
+    print(f"Verified standalone merged checkpoint at: {args.output_dir}")  # noqa: T201
     return 0
 
 

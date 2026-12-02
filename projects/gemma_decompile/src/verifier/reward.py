@@ -39,10 +39,7 @@ def compute_reward(
     zero_warning_score = WEIGHT_ZERO_WARNINGS if warning_count == 0 else 0.0
     ghidra_clean_score = WEIGHT_GHIDRA_CLEAN if ghidra_artifact_count == 0 else 0.0
 
-    if total_cases > 0:
-        pass_rate = min(1.0, max(0.0, passed_cases / total_cases))
-    else:
-        pass_rate = 0.0
+    pass_rate = min(1.0, max(0.0, passed_cases / total_cases)) if total_cases > 0 else 0.0
     functional_score = round(WEIGHT_FUNCTIONAL * pass_rate, 6)
 
     total = round(

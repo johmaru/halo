@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import threading
@@ -12,11 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from prompts.decompile import build_decompile_messages
-from scripts.eval_baseline.evaluate import load_jsonl_dataset
-from scripts.eval_baseline.openai_client import OpenAIChatConfig, call_chat_completion
 from verifier.extractor import strip_thinking_blocks
 from verifier.models import VerificationTask, VerifierConfig
 from verifier.verifier import CVerifier
+
+from scripts.eval_baseline.evaluate import load_jsonl_dataset
+from scripts.eval_baseline.openai_client import OpenAIChatConfig, call_chat_completion
 
 from .endpoint import (
     EndpointSpec,
@@ -128,8 +130,6 @@ def _score_rollout_output(
 
 
 def _atomic_write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
-    import json
-
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
     with tmp.open("w", encoding="utf-8") as fh:
@@ -146,11 +146,14 @@ def _sample_single_rollout(
     chat_config: OpenAIChatConfig,
     verifier: CVerifier,
 ) -> dict[str, Any]:
-    messages = build_decompile_messages(
-        symbol_name=str(row["symbol_name"]),
-        asm=str(row["asm"]),
-        ghidra_pseudo_c=str(row["ghidra_pseudo_c"]),
-    )
+    if isinstance(row.get("prompt"), list) and row["prompt"]:
+        messages = [dict(m) for m in row["prompt"]]
+    else:
+        messages = build_decompile_messages(
+            symbol_name=str(row["symbol_name"]),
+            asm=str(row["asm"]),
+            ghidra_pseudo_c=str(row["ghidra_pseudo_c"]),
+        )
     t0 = time.perf_counter()
     raw_response = ""
     prompt_toks: int | None = None
@@ -190,8 +193,6 @@ def collect_teacher_rollouts(
     resume: bool = False,
 ) -> list[dict[str, Any]]:
     """Collect verified Teacher rollouts, stopping early per task once a clean 1.0 hits."""
-    import json
-
     validate_open_weight_model(endpoint_spec.model)
     chat_config = endpoint_spec.to_openai_config()
 
@@ -239,26 +240,26 @@ def collect_teacher_rollouts(
                 break
         return produced
 
-    with output_path.open(mode, encoding="utf-8") as fh:
-        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-            futs = {pool.submit(_run_task, row): row for row in pending_tasks}
-            done_cnt = 0
-            for fut in as_completed(futs):
-                batch = fut.result()
-                done_cnt += 1
-                with lock:
-                    for rec in batch:
-                        all_records.append(rec)
-                        fh.write(json.dumps(rec) + "\n")
-                    fh.flush()
-                elapsed = time.perf_counter() - start_time
-                eta = (elapsed / done_cnt) * max(0, len(pending_tasks) - done_cnt)
-                print(
-                    f"[teacher {done_cnt}/{len(pending_tasks)}] "
-                    f"records={len(all_records)} eta={eta:.0f}s",
-                    file=sys.stderr,
-                    flush=True,
-                )
+    with (
+        output_path.open(mode, encoding="utf-8") as fh,
+        ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool,
+    ):
+        futs = {pool.submit(_run_task, row): row for row in pending_tasks}
+        for done_cnt, fut in enumerate(as_completed(futs), start=1):
+            batch = fut.result()
+            with lock:
+                for rec in batch:
+                    all_records.append(rec)
+                    fh.write(json.dumps(rec) + "\n")
+                fh.flush()
+            elapsed = time.perf_counter() - start_time
+            eta = (elapsed / done_cnt) * max(0, len(pending_tasks) - done_cnt)
+            print(  # noqa: T201
+                f"[teacher {done_cnt}/{len(pending_tasks)}] "
+                f"records={len(all_records)} eta={eta:.0f}s",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _sort_key(r: dict[str, Any]) -> tuple[str, str, int]:
         return (
@@ -283,8 +284,6 @@ def collect_student_rollouts(
     resume: bool = False,
 ) -> list[dict[str, Any]]:
     """Sample K Student rollouts per task and score every completion with ``CVerifier``."""
-    import json
-
     validate_open_weight_model(endpoint_spec.model)
     chat_config = endpoint_spec.to_openai_config()
 
@@ -310,36 +309,36 @@ def collect_student_rollouts(
     mode = "a" if (resume and output_path.is_file()) else "w"
     start_time = time.perf_counter()
 
-    with output_path.open(mode, encoding="utf-8") as fh:
-        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-            futs = {
-                pool.submit(
-                    _sample_single_rollout,
-                    row,
-                    role="student",
-                    sample_index=idx,
-                    chat_config=chat_config,
-                    verifier=verifier,
-                ): (row["func_id"], row.get("opt_level", ""), idx)
-                for row, idx in work
-            }
-            done_cnt = 0
-            for fut in as_completed(futs):
-                rec = fut.result()
-                done_cnt += 1
-                with lock:
-                    all_records.append(rec)
-                    fh.write(json.dumps(rec) + "\n")
-                    fh.flush()
-                if done_cnt % 5 == 0 or done_cnt == len(work):
-                    elapsed = time.perf_counter() - start_time
-                    eta = (elapsed / done_cnt) * max(0, len(work) - done_cnt)
-                    print(
-                        f"[student {done_cnt}/{len(work)}] reward={rec['reward']:.2f} "
-                        f"eta={eta:.0f}s",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+    with (
+        output_path.open(mode, encoding="utf-8") as fh,
+        ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool,
+    ):
+        futs = {
+            pool.submit(
+                _sample_single_rollout,
+                row,
+                role="student",
+                sample_index=idx,
+                chat_config=chat_config,
+                verifier=verifier,
+            ): (row["func_id"], row.get("opt_level", ""), idx)
+            for row, idx in work
+        }
+        for done_cnt, fut in enumerate(as_completed(futs), start=1):
+            rec = fut.result()
+            with lock:
+                all_records.append(rec)
+                fh.write(json.dumps(rec) + "\n")
+                fh.flush()
+            if done_cnt % 5 == 0 or done_cnt == len(work):
+                elapsed = time.perf_counter() - start_time
+                eta = (elapsed / done_cnt) * max(0, len(work) - done_cnt)
+                print(  # noqa: T201
+                    f"[student {done_cnt}/{len(work)}] reward={rec['reward']:.2f} "
+                    f"eta={eta:.0f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def _sort_key(r: dict[str, Any]) -> tuple[str, str, int]:
         return (
@@ -469,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
             verifier=verifier,
             resume=args.resume,
         )
-        print(f"Teacher rollouts saved: {len(t_recs)} -> {args.teacher_output}")
+        print(f"Teacher rollouts saved: {len(t_recs)} -> {args.teacher_output}")  # noqa: T201
 
     if args.mode in ("student", "both"):
         s_spec = endpoint_spec_from_args(args, "student")
@@ -482,7 +481,7 @@ def main(argv: list[str] | None = None) -> int:
             verifier=verifier,
             resume=args.resume,
         )
-        print(f"Student rollouts saved: {len(s_recs)} -> {args.student_output}")
+        print(f"Student rollouts saved: {len(s_recs)} -> {args.student_output}")  # noqa: T201
 
     return 0
 

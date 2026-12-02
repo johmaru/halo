@@ -8,7 +8,7 @@ model_name_or_path: checkpoints/sft-gemma4-e4b-merged
 attn_implementation: sdpa
 
 # --- Dataset (pre-split strictly by func_id; never set test_size here) ---
-dataset: data/train/offline_grpo_dataset
+dataset: johmaru/gemma-decompile-halo:offline_grpo
 
 # --- Offline GRPO Hyperparameters ---
 use_chunked_grpo_logprobs: true
@@ -57,7 +57,7 @@ save_only_model: true
 # --- Logging & Data ---
 logging_steps: 1
 logging_first_step: true
-report_to: wandb
+report_to: "none"
 num_eval_examples: 8
 dataloader_num_workers: 2
 remove_unused_columns: false

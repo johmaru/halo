@@ -17,6 +17,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from verifier.extractor import strip_thinking_blocks
+from verifier.models import VerificationTask, VerifierConfig
+from verifier.verifier import CVerifier
+
 from scripts.eval_baseline.openai_client import OpenAIChatConfig, call_chat_completion
 from scripts.offline_prep.compile_elf import ELF_TARGET, compile_seed_to_stripped_elf
 from scripts.offline_prep.llvm_tools import LlvmToolchain, resolve_llvm_toolchain
@@ -27,9 +31,6 @@ from scripts.offline_prep.manifest import (
     write_manifest,
 )
 from scripts.offline_prep.seed_catalog import SeedFunction
-from verifier.extractor import strip_thinking_blocks
-from verifier.models import VerificationTask, VerifierConfig
-from verifier.verifier import CVerifier
 
 from .categories import (
     CATEGORY_BY_NAME,
@@ -402,7 +403,7 @@ def _synthesize_one_slot(
             )
             if seed is None:
                 feedback = val_err
-                print(
+                print(  # noqa: T201
                     f"  [retry {category} slot={slot_index} "
                     f"attempt={_attempt}/{max_attempts}] {feedback[:180]}",
                     file=sys.stderr,
@@ -423,7 +424,7 @@ def _synthesize_one_slot(
             reg_err = registry.check_and_register(row)
             if reg_err is not None:
                 feedback = reg_err
-                print(
+                print(  # noqa: T201
                     f"  [retry {category} slot={slot_index} "
                     f"attempt={_attempt}/{max_attempts}] {feedback[:180]}",
                     file=sys.stderr,
@@ -433,7 +434,7 @@ def _synthesize_one_slot(
             return row
         except Exception as exc:
             feedback = str(exc)[:300]
-            print(
+            print(  # noqa: T201
                 f"  [retry {category} slot={slot_index} "
                 f"attempt={_attempt}/{max_attempts}] {feedback[:180]}",
                 file=sys.stderr,
@@ -493,7 +494,7 @@ def synthesize_seed_dataset(
 
     registry = SeedRegistry(leak_gate, existing_rows, excluded_rows=excluded_rows)
     target_counts = allocate_category_counts(total_functions)
-    existing_by_cat: dict[str, int] = {k: 0 for k in target_counts}
+    existing_by_cat: dict[str, int] = dict.fromkeys(target_counts, 0)
     for row in existing_rows:
         cat = str(row.get("category", ""))
         if cat in existing_by_cat:
@@ -518,40 +519,42 @@ def synthesize_seed_dataset(
     started = time.perf_counter()
     is_resume = resume and output_path.is_file()
 
-    with output_path.open("a" if is_resume else "w", encoding="utf-8") as append_fh:
-        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
-            futures = {
-                pool.submit(
-                    _synthesize_one_slot,
-                    category=cat,
-                    motif=motif,
-                    slot_index=slot_idx,
-                    chat_config=chat_config,
-                    registry=registry,
-                    verifier=verifier,
-                    toolchain=toolchain,
-                    opt_level=opt_level,
-                    max_attempts=max_attempts_per_seed,
-                ): (cat, slot_idx)
-                for cat, motif, slot_idx in work_items
-            }
-            for fut in as_completed(futures):
-                cat, slot_idx = futures[fut]
-                row = fut.result()
-                completed += 1
-                if row is not None:
-                    with file_lock:
-                        accepted_rows.append(row)
-                        append_fh.write(json.dumps(row) + "\n")
-                        append_fh.flush()
-                else:
-                    failed += 1
-                elapsed = time.perf_counter() - started
-                print(
-                    f"[synth {completed}/{len(work_items)}] cat={cat} slot={slot_idx} "
-                    f"accepted={len(accepted_rows)} failed={failed} elapsed={elapsed:.1f}s",
-                    flush=True,
-                )
+    with (
+        output_path.open("a" if is_resume else "w", encoding="utf-8") as append_fh,
+        ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool,
+    ):
+        futures = {
+            pool.submit(
+                _synthesize_one_slot,
+                category=cat,
+                motif=motif,
+                slot_index=slot_idx,
+                chat_config=chat_config,
+                registry=registry,
+                verifier=verifier,
+                toolchain=toolchain,
+                opt_level=opt_level,
+                max_attempts=max_attempts_per_seed,
+            ): (cat, slot_idx)
+            for cat, motif, slot_idx in work_items
+        }
+        for fut in as_completed(futures):
+            cat, slot_idx = futures[fut]
+            row = fut.result()
+            completed += 1
+            if row is not None:
+                with file_lock:
+                    accepted_rows.append(row)
+                    append_fh.write(json.dumps(row) + "\n")
+                    append_fh.flush()
+            else:
+                failed += 1
+            elapsed = time.perf_counter() - started
+            print(  # noqa: T201
+                f"[synth {completed}/{len(work_items)}] cat={cat} slot={slot_idx} "
+                f"accepted={len(accepted_rows)} failed={failed} elapsed={elapsed:.1f}s",
+                flush=True,
+            )
 
     accepted_rows.sort(key=lambda r: str(r["func_id"]))
     _atomic_write_jsonl(output_path, accepted_rows)
@@ -670,7 +673,7 @@ def main(argv: list[str] | None = None) -> int:
         seed_rng=args.seed,
         llvm_bin=args.llvm_bin,
     )
-    print(f"Saved {len(rows)} verified training seeds to {args.output}")
+    print(f"Saved {len(rows)} verified training seeds to {args.output}")  # noqa: T201
     return 0
 
 

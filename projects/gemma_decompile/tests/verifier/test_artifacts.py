@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from verifier.artifacts import detect_ghidra_artifacts
 
 

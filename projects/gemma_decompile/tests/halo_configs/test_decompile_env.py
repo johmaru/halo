@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from halo_env.decompile_env import HybridDecompileGrader
 from verifier.compiler import _is_clang_compiler, resolve_clang
 
