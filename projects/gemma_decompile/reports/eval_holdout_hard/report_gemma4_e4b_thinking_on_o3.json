@@ -1,0 +1,114 @@
+{
+  "mode": "openai_api",
+  "model": "Gemma-4-E4B-it-Q8_0",
+  "overall": {
+    "total": 24,
+    "compile_rate": 0.708333,
+    "zero_warning_rate": 0.208333,
+    "ghidra_clean_rate": 1.0,
+    "compiled_and_clean_rate": 0.708333,
+    "pass_rate": 0.0,
+    "mean_reward": 0.391667
+  },
+  "by_opt_level": {
+    "O3": {
+      "total": 24,
+      "compile_rate": 0.708333,
+      "zero_warning_rate": 0.208333,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 0.708333,
+      "pass_rate": 0.0,
+      "mean_reward": 0.391667
+    }
+  },
+  "by_category": {
+    "hard_jumptable_fsm": {
+      "total": 6,
+      "compile_rate": 0.833333,
+      "zero_warning_rate": 0.333333,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 0.833333,
+      "pass_rate": 0.0,
+      "mean_reward": 0.425
+    },
+    "hard_multi_func_tu": {
+      "total": 6,
+      "compile_rate": 0.5,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 0.5,
+      "pass_rate": 0.0,
+      "mean_reward": 0.225
+    },
+    "hard_simd_vectorized": {
+      "total": 6,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 0.5,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.725
+    },
+    "hard_struct_layout": {
+      "total": 6,
+      "compile_rate": 0.5,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 0.5,
+      "pass_rate": 0.0,
+      "mean_reward": 0.191667
+    }
+  },
+  "status_counts": {
+    "compile_failed": 6,
+    "ok": 9,
+    "runtime_crash": 7,
+    "runtime_timeout": 1,
+    "safety_violation": 1
+  },
+  "length_stats": {
+    "prompt_chars": {
+      "min": 4791,
+      "p50": 8234.5,
+      "p95": 15211.2,
+      "max": 19794,
+      "mean": 9320.8
+    },
+    "completion_chars": {
+      "min": 12315,
+      "p50": 19778.5,
+      "p95": 24189.4,
+      "max": 38975,
+      "mean": 19814.6
+    },
+    "estimated_prompt_tokens": {
+      "min": 1198,
+      "p50": 2059.0,
+      "p95": 3802.8,
+      "max": 4949,
+      "mean": 2330.6
+    },
+    "estimated_completion_tokens": {
+      "min": 3079,
+      "p50": 4945.0,
+      "p95": 6047.6,
+      "max": 9744,
+      "mean": 4954.1
+    },
+    "api_prompt_tokens": {
+      "min": 2270,
+      "p50": 4330.0,
+      "p95": 8135.5,
+      "max": 10990,
+      "mean": 4874.9
+    },
+    "api_completion_tokens": {
+      "min": 4000,
+      "p50": 6537.0,
+      "p95": 8522.2,
+      "max": 13207,
+      "mean": 6712.8
+    }
+  },
+  "api_errors": 0
+}

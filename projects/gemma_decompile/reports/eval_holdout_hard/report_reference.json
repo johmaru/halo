@@ -1,0 +1,95 @@
+{
+  "mode": "reference",
+  "model": "reference_c",
+  "overall": {
+    "total": 24,
+    "compile_rate": 1.0,
+    "zero_warning_rate": 1.0,
+    "ghidra_clean_rate": 1.0,
+    "compiled_and_clean_rate": 1.0,
+    "pass_rate": 1.0,
+    "mean_reward": 1.0
+  },
+  "by_opt_level": {
+    "O3": {
+      "total": 24,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 1.0,
+      "mean_reward": 1.0
+    }
+  },
+  "by_category": {
+    "hard_jumptable_fsm": {
+      "total": 6,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 1.0,
+      "mean_reward": 1.0
+    },
+    "hard_multi_func_tu": {
+      "total": 6,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 1.0,
+      "mean_reward": 1.0
+    },
+    "hard_simd_vectorized": {
+      "total": 6,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 1.0,
+      "mean_reward": 1.0
+    },
+    "hard_struct_layout": {
+      "total": 6,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 1.0,
+      "mean_reward": 1.0
+    }
+  },
+  "status_counts": {
+    "ok": 24
+  },
+  "length_stats": {
+    "prompt_chars": {
+      "min": 4791,
+      "p50": 8234.5,
+      "p95": 15211.2,
+      "max": 19794,
+      "mean": 9320.8
+    },
+    "completion_chars": {
+      "min": 385,
+      "p50": 1595.5,
+      "p95": 3229.7,
+      "max": 4660,
+      "mean": 1704.5
+    },
+    "estimated_prompt_tokens": {
+      "min": 1198,
+      "p50": 2059.0,
+      "p95": 3802.8,
+      "max": 4949,
+      "mean": 2330.6
+    },
+    "estimated_completion_tokens": {
+      "min": 97,
+      "p50": 399.5,
+      "p95": 807.8,
+      "max": 1165,
+      "mean": 426.5
+    }
+  }
+}

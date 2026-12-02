@@ -1,0 +1,64 @@
+# Verified Hybrid Decompilation — Offline GRPO LoRA (Gemma-4 E4B-it, Dense, Thinking OFF)
+# Expects a standalone merged Stage-1 SFT checkpoint via projects/gemma_decompile/scripts/train/merge_sft_lora.py
+# (or replace with checkpoints/sft-gemma4-e4b-full or base google/gemma-4-E4B-it).
+# Launch: torchrun --nproc_per_node=<GPUS> scripts/training/grpo/offline.py projects/gemma_decompile/configs/halo/offline_grpo_gemma4_e4b_lora.yaml
+
+# --- Model ---
+model_name_or_path: checkpoints/sft-gemma4-e4b-merged
+attn_implementation: sdpa
+
+# --- Dataset (pre-split strictly by func_id; never set test_size here) ---
+dataset: data/train/offline_grpo_dataset
+
+# --- Offline GRPO Hyperparameters ---
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+drop_degenerate_groups: true
+
+# --- Sequence Lengths ---
+max_prompt_length: 14336
+max_completion_length: 6144
+
+# --- PEFT (LoRA, lm_head excluded for chunked GRPO logprobs) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 2.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+learning_rate: 2.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/offline-grpo-gemma4-e4b-lora
+save_steps: 50
+eval_strategy: steps
+eval_steps: 25
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging & Data ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+num_eval_examples: 8
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

@@ -1,0 +1,129 @@
+{
+  "mode": "openai_api",
+  "model": "Gemma-4-31B-it-QAT-Q4_0-MTP",
+  "overall": {
+    "total": 72,
+    "compile_rate": 0.986111,
+    "zero_warning_rate": 0.958333,
+    "ghidra_clean_rate": 1.0,
+    "compiled_and_clean_rate": 0.986111,
+    "pass_rate": 0.861111,
+    "mean_reward": 0.953056
+  },
+  "by_opt_level": {
+    "O3": {
+      "total": 72,
+      "compile_rate": 0.986111,
+      "zero_warning_rate": 0.958333,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 0.986111,
+      "pass_rate": 0.861111,
+      "mean_reward": 0.953056
+    }
+  },
+  "by_category": {
+    "array_pointer": {
+      "total": 12,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 0.916667,
+      "mean_reward": 0.975
+    },
+    "bitwise": {
+      "total": 12,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 1.0,
+      "mean_reward": 1.0
+    },
+    "control_arithmetic": {
+      "total": 12,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 0.916667,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 0.75,
+      "mean_reward": 0.914167
+    },
+    "hash_checksum": {
+      "total": 12,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 1.0,
+      "mean_reward": 1.0
+    },
+    "state_machine": {
+      "total": 12,
+      "compile_rate": 0.916667,
+      "zero_warning_rate": 0.833333,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 0.916667,
+      "pass_rate": 0.833333,
+      "mean_reward": 0.904167
+    },
+    "struct_layout": {
+      "total": 12,
+      "compile_rate": 1.0,
+      "zero_warning_rate": 1.0,
+      "ghidra_clean_rate": 1.0,
+      "compiled_and_clean_rate": 1.0,
+      "pass_rate": 0.666667,
+      "mean_reward": 0.925
+    }
+  },
+  "status_counts": {
+    "ok": 71,
+    "safety_violation": 1
+  },
+  "length_stats": {
+    "prompt_chars": {
+      "min": 1618,
+      "p50": 3444.5,
+      "p95": 6894.3,
+      "max": 20485,
+      "mean": 4013.8
+    },
+    "completion_chars": {
+      "min": 1993,
+      "p50": 10161.5,
+      "p95": 18129.6,
+      "max": 22934,
+      "mean": 10874.4
+    },
+    "estimated_prompt_tokens": {
+      "min": 405,
+      "p50": 861.5,
+      "p95": 1724.0,
+      "max": 5122,
+      "mean": 1003.8
+    },
+    "estimated_completion_tokens": {
+      "min": 499,
+      "p50": 2540.5,
+      "p95": 4532.4,
+      "max": 5734,
+      "mean": 2719.0
+    },
+    "api_prompt_tokens": {
+      "min": 581,
+      "p50": 1657.5,
+      "p95": 3593.0,
+      "max": 12191,
+      "mean": 1958.4
+    },
+    "api_completion_tokens": {
+      "min": 707,
+      "p50": 4133.5,
+      "p95": 7751.8,
+      "max": 9726,
+      "mean": 4546.4
+    }
+  },
+  "api_errors": 0
+}

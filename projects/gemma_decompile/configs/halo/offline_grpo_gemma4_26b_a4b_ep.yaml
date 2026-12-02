@@ -1,0 +1,58 @@
+# Verified Hybrid Decompilation — Offline GRPO Full Fine-Tune (Gemma-4 26B-A4B-it, MoE EP=8)
+# Replace model_name_or_path with Stage-1 SFT checkpoint path or google/gemma-4-26B-A4B-it.
+# Launch: torchrun --nproc_per_node=8 scripts/training/grpo/offline.py projects/gemma_decompile/configs/halo/offline_grpo_gemma4_26b_a4b_ep.yaml
+
+# --- Model & MoE ---
+model_name_or_path: checkpoints/sft-gemma4-26b-a4b-ep
+attn_implementation: sdpa
+moe_balancing: none
+
+# --- Parallelism (EP=8) ---
+expert_parallel_size: 8
+
+# --- Dataset (pre-split strictly by func_id; never set test_size here) ---
+dataset: data/train/offline_grpo_dataset
+
+# --- Offline GRPO Hyperparameters ---
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+drop_degenerate_groups: true
+
+# --- Sequence Lengths ---
+max_prompt_length: 14336
+max_completion_length: 6144
+
+# --- Full Fine-Tune ---
+use_peft: false
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 2.0
+gradient_accumulation_steps: 2
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 6
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/offline-grpo-gemma4-26b-a4b-ep
+save_steps: 35
+eval_strategy: steps
+eval_steps: 20
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging & Data ---
+logging_steps: 1
+logging_first_step: true
+report_to: wandb
+num_eval_examples: 8
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

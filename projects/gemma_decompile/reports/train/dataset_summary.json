@@ -1,0 +1,119 @@
+{
+  "open_weight_policy": "permissive_open_weight_only",
+  "teacher_model": "google/gemma-4-26b-a4b-it-maas",
+  "teacher_models": [
+    "Gemma-4-31B-it-QAT-Q4_0-MTP",
+    "google/gemma-4-26b-a4b-it-maas"
+  ],
+  "seed_teacher_counts": {
+    "Gemma-4-31B-it-QAT-Q4_0-MTP": 28,
+    "google/gemma-4-26b-a4b-it-maas": 279
+  },
+  "teacher_rollout_breakdown": {
+    "Gemma-4-31B-it-QAT-Q4_0-MTP": {
+      "attempts": 37,
+      "unique_tasks": 33,
+      "perfect_clean_tasks": 32,
+      "pass_rate": 0.9696969696969697,
+      "sft_selected_rows": 32,
+      "api_errors": 0,
+      "prompt_tokens": 84599,
+      "completion_tokens": 258169
+    },
+    "google/gemma-4-26b-a4b-it-maas": {
+      "attempts": 1643,
+      "unique_tasks": 889,
+      "perfect_clean_tasks": 616,
+      "pass_rate": 0.6929133858267716,
+      "sft_selected_rows": 616,
+      "api_errors": 0,
+      "prompt_tokens": 4285760,
+      "completion_tokens": 4803646
+    }
+  },
+  "student_model": "",
+  "holdout_functions_checked": 96,
+  "total_functions": 307,
+  "train_functions": 276,
+  "val_functions": 31,
+  "train_val_disjoint": true,
+  "total_tasks": 921,
+  "category_task_counts": {
+    "train_array_pointer": 81,
+    "train_core_zero_warn": 90,
+    "train_multi_func_tu": 150,
+    "train_simd_vectorized": 117,
+    "train_state_machine": 219,
+    "train_struct_layout": 264
+  },
+  "max_prompt_chars": 37793,
+  "est_max_prompt_tokens": 12661,
+  "sft": {
+    "train_rows": 572,
+    "val_rows": 76,
+    "total_rows": 648,
+    "teacher_count": 648,
+    "by_teacher_model": {
+      "Gemma-4-31B-it-QAT-Q4_0-MTP": 32,
+      "google/gemma-4-26b-a4b-it-maas": 616
+    },
+    "by_category": {
+      "train_array_pointer": {
+        "total_tasks": 81,
+        "sft_rows": 60,
+        "pass_rate": 0.7407407407407407
+      },
+      "train_core_zero_warn": {
+        "total_tasks": 90,
+        "sft_rows": 74,
+        "pass_rate": 0.8222222222222222
+      },
+      "train_multi_func_tu": {
+        "total_tasks": 150,
+        "sft_rows": 118,
+        "pass_rate": 0.7866666666666666
+      },
+      "train_simd_vectorized": {
+        "total_tasks": 117,
+        "sft_rows": 111,
+        "pass_rate": 0.9487179487179487
+      },
+      "train_state_machine": {
+        "total_tasks": 219,
+        "sft_rows": 100,
+        "pass_rate": 0.45662100456621
+      },
+      "train_struct_layout": {
+        "total_tasks": 264,
+        "sft_rows": 185,
+        "pass_rate": 0.7007575757575758
+      }
+    },
+    "fallback_count": 0,
+    "fallback_rejected_count": 0,
+    "fallback_ratio": 0.0,
+    "skipped_count": 273,
+    "allow_reference_fallback": false
+  },
+  "offline_grpo": {
+    "group_size": 6,
+    "anchor_teacher": true,
+    "train_rows": 0,
+    "val_rows": 0,
+    "total_rows": 0,
+    "anchored_groups": 0,
+    "dropped_insufficient_samples": 0,
+    "dropped_no_perfect_anchor": 0,
+    "dropped_zero_variance": 0,
+    "mean_reward_spread": 0.0
+  },
+  "env_grpo": {
+    "train_rows": 828,
+    "val_rows": 93
+  },
+  "hf_datasets_exported": {
+    "env_grpo_dataset": true,
+    "sft_dataset": true,
+    "offline_grpo_dataset": false
+  }
+}

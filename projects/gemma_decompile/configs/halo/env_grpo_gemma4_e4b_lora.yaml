@@ -1,0 +1,127 @@
+# Verified Hybrid Decompilation — Online / Environmental GRPO LoRA
+# (Gemma-4 E4B-it, Dense, Thinking OFF, single-turn CVerifier environment)
+#
+# Merge Stage-1 SFT LoRA (projects/gemma_decompile/scripts/train/merge_sft_lora.py) or substitute
+# checkpoints/sft-gemma4-e4b-full / google/gemma-4-E4B-it, then serve vLLM:
+#   vllm serve checkpoints/sft-gemma4-e4b-merged \
+#     --chat-template projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-toggle.jinja \
+#     --return-tokens-as-token-ids \
+#     --weight-transfer-config '{"backend":"nccl"}'
+#
+# Launch training via our thin wrapper (keeps Halo core unmodified while passing
+# DecompileEnvironment directly to DistributedAsyncEnvironmentalGRPOTrainer):
+#   DIST_NCCL_TIMEOUT_MINUTES=60 torchrun --nproc_per_node=<TRAIN_GPUS> \
+#     projects/gemma_decompile/scripts/train/run_env_grpo.py projects/gemma_decompile/configs/halo/env_grpo_gemma4_e4b_lora.yaml
+
+# --- Model & Chat Template ---
+model_name_or_path: checkpoints/sft-gemma4-e4b-merged
+chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-toggle.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+# --- Parallelism (pure DP / ZeRO-2; never set EP/FP32-experts on dense E4B) ---
+fsdp_reshard_after_forward: false
+
+# --- PEFT (LoRA, lm_head excluded for chunked GRPO logprobs) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Environment (registered & injected by scripts/train/run_env_grpo.py) ---
+environment_type: hybrid_decompile
+max_turns: 1
+environment_kwargs:
+  max_length_cutoff_recoveries: 0
+  compile_timeout_s: 15.0
+  run_timeout_s: 5.0
+rewards:
+  - source: environment
+
+# --- Dataset (pre-split strictly by func_id; never set test_size here) ---
+dataset: data/train/env_grpo_dataset
+context_fields:
+  - func_id
+  - symbol_name
+  - shared_header
+  - test_harness
+  - expected_tests
+  - opt_level
+  - category
+
+# --- Sequence & Rollout Budgets ---
+# Note: Environmental GRPO uses rollout_max_tokens instead of max_completion_length, and
+# forbids rollout_max_thinking_tokens / rollout_max_answer_tokens / reasoning_floor /
+# reasoning_price_cap when rollout_thinking is false.
+max_prompt_length: 14336
+rollout_thinking: false
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 6144
+rollout_max_episode_tokens: 6144
+
+# --- Ray Workers & vLLM Servers ---
+rollout_actor_budget: 64
+max_concurrent_rollouts: 32
+rollout_server_configs:
+  - url: "http://localhost:8000"
+    group_port: 51216
+rollout_connection_timeout: 180.0
+request_timeout: 600.0
+max_retries: 1
+episode_timeout: 1200.0
+enable_prefetch: true
+
+# --- GRPO Objective & IS Trust Region (aligned with Halo Gemma-4 recipes) ---
+num_generations: 8
+num_generations_eval: 1
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+early_stop_on_skipped_updates: true
+scale_rewards: batch
+scale_rewards_std_floor: 0.2
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+eval_rollout_batch_size: 32
+gradient_accumulation_steps: 16
+max_steps: 200
+learning_rate: 1.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+fp32_grad_reduce: true
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/env-grpo-gemma4-e4b-lora
+save_steps: 20
+save_total_limit: 4
+eval_strategy: steps
+eval_steps: 25
+eval_on_start: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to:
+  - wandb

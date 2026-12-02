@@ -1,0 +1,131 @@
+{
+  "mode": "raw_ghidra",
+  "model": "ghidra_headless",
+  "overall": {
+    "total": 216,
+    "compile_rate": 0.0,
+    "zero_warning_rate": 0.0,
+    "ghidra_clean_rate": 0.0,
+    "compiled_and_clean_rate": 0.0,
+    "pass_rate": 0.0,
+    "mean_reward": 0.0
+  },
+  "by_opt_level": {
+    "O1": {
+      "total": 72,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "O2": {
+      "total": 72,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "O3": {
+      "total": 72,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    }
+  },
+  "by_category": {
+    "array_pointer": {
+      "total": 36,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "bitwise": {
+      "total": 36,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "control_arithmetic": {
+      "total": 36,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "hash_checksum": {
+      "total": 36,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "state_machine": {
+      "total": 36,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "struct_layout": {
+      "total": 36,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    }
+  },
+  "status_counts": {
+    "compile_failed": 216
+  },
+  "length_stats": {
+    "prompt_chars": {
+      "min": 1618,
+      "p50": 3046.0,
+      "p95": 6615.2,
+      "max": 20485,
+      "mean": 3620.3
+    },
+    "completion_chars": {
+      "min": 144,
+      "p50": 720.0,
+      "p95": 2102.2,
+      "max": 6972,
+      "mean": 926.3
+    },
+    "estimated_prompt_tokens": {
+      "min": 405,
+      "p50": 762.0,
+      "p95": 1654.5,
+      "max": 5122,
+      "mean": 905.5
+    },
+    "estimated_completion_tokens": {
+      "min": 36,
+      "p50": 180.0,
+      "p95": 526.2,
+      "max": 1743,
+      "mean": 231.9
+    }
+  }
+}

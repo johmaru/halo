@@ -1,0 +1,297 @@
+"""CPU validation tests for Gemma 4 Thinking-OFF Jinja template and Halo YAML configs."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any
+
+import jinja2
+import pytest
+import yaml
+
+from scripts.train.merge_sft_lora import build_merge_command, verify_merged_checkpoint
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+HALO_ROOT = Path(__file__).resolve().parents[4]
+CONFIGS_DIR = PROJECT_ROOT / "configs" / "halo"
+TEMPLATE_PATH = CONFIGS_DIR / "templates" / "gemma4-text-thinking-toggle.jinja"
+
+EXPECTED_CONFIG_FILES: tuple[str, ...] = (
+    "sft_gemma4_e4b_lora.yaml",
+    "sft_gemma4_e4b_full.yaml",
+    "sft_gemma4_26b_a4b_ep.yaml",
+    "offline_grpo_gemma4_e4b_lora.yaml",
+    "offline_grpo_gemma4_26b_a4b_ep.yaml",
+    "env_grpo_gemma4_e4b_lora.yaml",
+)
+
+DENSE_E4B_CONFIGS: tuple[str, ...] = (
+    "sft_gemma4_e4b_lora.yaml",
+    "sft_gemma4_e4b_full.yaml",
+    "offline_grpo_gemma4_e4b_lora.yaml",
+    "env_grpo_gemma4_e4b_lora.yaml",
+)
+
+MOE_26B_CONFIGS: tuple[str, ...] = (
+    "sft_gemma4_26b_a4b_ep.yaml",
+    "offline_grpo_gemma4_26b_a4b_ep.yaml",
+)
+
+
+def _render_gemma4_template(
+    messages: list[dict[str, Any]],
+    *,
+    add_generation_prompt: bool = False,
+    **template_kwargs: Any,
+) -> str:
+    def _raise_exc(msg: str) -> str:
+        raise ValueError(msg)
+
+    env = jinja2.Environment(autoescape=False, keep_trailing_newline=True)
+    env.globals["raise_exception"] = _raise_exc
+    tmpl = env.from_string(TEMPLATE_PATH.read_text(encoding="utf-8"))
+    return tmpl.render(
+        messages=messages,
+        bos_token="<bos>",
+        add_generation_prompt=add_generation_prompt,
+        **template_kwargs,
+    )
+
+
+def _load_yaml(filename: str) -> tuple[str, dict[str, Any]]:
+    path = CONFIGS_DIR / filename
+    assert path.is_file(), f"Missing Halo YAML config: {path}"
+    raw_text = path.read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw_text)
+    assert isinstance(parsed, dict)
+    return raw_text, parsed
+
+
+def test_gemma4_toggle_template_default_and_false_omit_thinking() -> None:
+    msgs = [
+        {"role": "system", "content": "Follow C11 rules."},
+        {"role": "user", "content": "Decompile target foo."},
+    ]
+    rendered_default = _render_gemma4_template(msgs, add_generation_prompt=True)
+    rendered_false = _render_gemma4_template(
+        msgs, add_generation_prompt=True, enable_thinking=False
+    )
+    rendered_true = _render_gemma4_template(
+        msgs, add_generation_prompt=True, enable_thinking=True
+    )
+
+    assert rendered_default == rendered_false
+    assert "<|think|>" not in rendered_false
+    assert "<|channel>thought" not in rendered_false
+    assert rendered_false.startswith("<bos><|turn>system\nFollow C11 rules.<turn|>\n")
+    assert rendered_false.endswith("<|turn>user\nDecompile target foo.<turn|>\n<|turn>model\n")
+
+    # Satisfies Halo verify_template_closes_thinking contract.
+    assert "<|think|>\n" in rendered_true
+    assert rendered_false != rendered_true
+
+
+def test_gemma4_toggle_template_assistant_marker_and_tool_response() -> None:
+    sft_msgs = [
+        {"role": "system", "content": "Sys"},
+        {"role": "user", "content": "User"},
+        {"role": "assistant", "content": "```c\nint f(void) { return 0; }\n```"},
+    ]
+    rendered = _render_gemma4_template(sft_msgs, add_generation_prompt=False, enable_thinking=False)
+    marker = "<|turn>model\n"
+    assert marker in rendered
+    assert f"{marker}```c\nint f(void) {{ return 0; }}\n```<turn|>\n" in rendered
+    assert "<|think|>" not in rendered
+
+    tool_msgs = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "check", "arguments": {"x": 1}}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "check", "content": "ok"},
+    ]
+    after_tool_off = _render_gemma4_template(
+        tool_msgs, add_generation_prompt=True, enable_thinking=False
+    )
+    after_tool_on = _render_gemma4_template(
+        tool_msgs, add_generation_prompt=True, enable_thinking=True
+    )
+    assert "<|channel>thought" not in after_tool_off
+    assert after_tool_on.endswith("<|channel>thought\n")
+
+
+@pytest.mark.parametrize("filename", EXPECTED_CONFIG_FILES)
+def test_all_halo_configs_share_reproducibility_and_sdpa_invariants(filename: str) -> None:
+    raw_text, cfg = _load_yaml(filename)
+    assert cfg.get("attn_implementation") == "sdpa"
+    assert "test_size" not in cfg, "Never set test_size; datasets are pre-split by func_id"
+    assert cfg.get("padding_free") is not True
+    assert cfg.get("text_only_model") is not True
+    assert not any(
+        bad in raw_text for bad in ("C:\\", "C:/Users", "/Users/", "/home/")
+    ), f"{filename} must not hardcode OS paths"
+
+
+def test_sft_configs_token_limits_and_thinking_off_parity() -> None:
+    sft_files = (
+        "sft_gemma4_e4b_lora.yaml",
+        "sft_gemma4_e4b_full.yaml",
+        "sft_gemma4_26b_a4b_ep.yaml",
+    )
+    for filename in sft_files:
+        _, cfg = _load_yaml(filename)
+        assert cfg["max_length"] == 20480
+        if filename == "sft_gemma4_26b_a4b_ep.yaml":
+            assert cfg["packing"] is False
+            assert "eval_packing" not in cfg
+            assert cfg["gradient_accumulation_steps"] == 2
+        else:
+            assert cfg["packing"] is True
+            assert cfg["eval_packing"] is False
+            assert cfg["gradient_accumulation_steps"] == 4
+        assert cfg["conversation_field"] == "messages"
+        assert cfg["train_on_completions_only"] is True
+        assert cfg["assistant_message_template"] == "<|turn>model\n"
+        assert cfg["pad_token"] == "<pad>"
+        assert "chat_template" not in cfg, "SFT must use Hub enable_thinking|default(false)"
+
+
+def test_halo_configs_warmup_steps_merged_handoff_and_valid_parser_keys() -> None:
+    halo_root = HALO_ROOT
+    valid_keys: set[str] = {
+        "eval_packing",
+        "lora_dropout",
+        "lora_r",
+        "lora_alpha",
+        "lora_target_modules",
+    }
+    assert (halo_root / "halo" / "configs").is_dir(), f"Missing Halo configs dir: {halo_root}"
+    for py in (halo_root / "halo" / "configs").rglob("*.py"):
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        valid_keys.add(item.target.id)
+    for ex in (halo_root / "examples").rglob("*.yaml"):
+        parsed = yaml.safe_load(ex.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            valid_keys.update(parsed.keys())
+
+    for filename in EXPECTED_CONFIG_FILES:
+        _, cfg = _load_yaml(filename)
+        assert "warmup_ratio" not in cfg, f"{filename} uses removed TRL key warmup_ratio"
+        assert isinstance(cfg.get("warmup_steps"), (int, float)) and cfg["warmup_steps"] > 0
+        unknown = sorted(set(cfg.keys()) - valid_keys)
+        assert not unknown, f"{filename} contains unknown Halo config keys: {unknown}"
+
+    run_env_src = (PROJECT_ROOT / "scripts" / "train" / "run_env_grpo.py").read_text(encoding="utf-8")
+    assert "halo.entrypoints.script" in run_env_src
+    assert "halo.trainers.script" not in run_env_src
+
+    _, off_e4b = _load_yaml("offline_grpo_gemma4_e4b_lora.yaml")
+    env_raw, env_e4b = _load_yaml("env_grpo_gemma4_e4b_lora.yaml")
+    assert off_e4b["model_name_or_path"] == "checkpoints/sft-gemma4-e4b-merged"
+    assert env_e4b["model_name_or_path"] == "checkpoints/sft-gemma4-e4b-merged"
+    assert not str(off_e4b["model_name_or_path"]).endswith("-lora")
+    assert "vllm serve checkpoints/sft-gemma4-e4b-merged" in env_raw
+
+    _, off_26b = _load_yaml("offline_grpo_gemma4_26b_a4b_ep.yaml")
+    assert off_26b["gradient_accumulation_steps"] == 2
+    assert off_26b["num_train_epochs"] == 2.0
+    assert off_26b["warmup_steps"] == 6
+
+
+def test_merge_sft_lora_command_and_checkpoint_validation(tmp_path: Path) -> None:
+    halo_dir = HALO_ROOT
+    adapter_dir = tmp_path / "adapter"
+    merged_dir = tmp_path / "merged"
+    cmd, env = build_merge_command(
+        adapter_dir=adapter_dir,
+        output_dir=merged_dir,
+        halo_dir=halo_dir,
+        dtype="bfloat16",
+        streaming=True,
+    )
+    assert "--adapter_dir" in cmd and str(adapter_dir) in cmd
+    assert "--output_dir" in cmd and str(merged_dir) in cmd
+    assert "--dtype" in cmd and "bfloat16" in cmd
+    assert "--streaming" in cmd
+    assert str(halo_dir.resolve()) in env["PYTHONPATH"]
+
+    merged_dir.mkdir(parents=True)
+    (merged_dir / "config.json").write_text("{}", encoding="utf-8")
+    (merged_dir / "model.safetensors").write_text("stub", encoding="utf-8")
+    (merged_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    verify_merged_checkpoint(merged_dir)
+
+    (merged_dir / "adapter_model.safetensors").write_text("bad", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unmerged PEFT adapter"):
+        verify_merged_checkpoint(merged_dir)
+
+
+def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
+    for filename in ("offline_grpo_gemma4_e4b_lora.yaml", "offline_grpo_gemma4_26b_a4b_ep.yaml"):
+        _, cfg = _load_yaml(filename)
+        assert cfg["max_prompt_length"] == 14336
+        assert cfg["max_completion_length"] == 6144
+        assert cfg["use_chunked_grpo_logprobs"] is True
+        assert cfg["drop_degenerate_groups"] is True
+        assert cfg["loss_type"] == "dapo"
+        assert cfg["remove_unused_columns"] is False
+        assert "chat_template" not in cfg
+
+
+@pytest.mark.parametrize("filename", DENSE_E4B_CONFIGS)
+def test_dense_e4b_configs_omit_moe_only_keys(filename: str) -> None:
+    _, cfg = _load_yaml(filename)
+    assert cfg.get("expert_parallel_size", 1) == 1
+    assert "fp32_experts" not in cfg
+    assert "fp32_router" not in cfg
+    assert "moe_balancing" not in cfg
+
+
+@pytest.mark.parametrize("filename", MOE_26B_CONFIGS)
+def test_moe_26b_configs_set_ep_and_moe_balancing_none(filename: str) -> None:
+    _, cfg = _load_yaml(filename)
+    assert cfg["expert_parallel_size"] == 8
+    assert cfg["moe_balancing"] == "none"
+
+
+@pytest.mark.parametrize("filename", EXPECTED_CONFIG_FILES)
+def test_peft_vs_full_ft_constraints(filename: str) -> None:
+    _, cfg = _load_yaml(filename)
+    if cfg.get("use_peft") is True:
+        assert "freeze_vision_tower" not in cfg, "Halo forbids freeze_vision_tower with PEFT"
+        targets = cfg["lora_target_modules"]
+        assert isinstance(targets, list)
+        assert "lm_head" not in targets
+        assert targets != ["all-linear"]
+
+
+def test_env_grpo_config_thinking_off_and_rollout_budget_contract() -> None:
+    _, cfg = _load_yaml("env_grpo_gemma4_e4b_lora.yaml")
+    assert cfg["rollout_thinking"] is False
+    assert cfg["max_prompt_length"] == 14336
+    assert cfg["rollout_max_tokens"] == 6144
+    assert cfg["rollout_max_episode_tokens"] == 6144
+    assert "max_completion_length" not in cfg
+    for forbidden in (
+        "rollout_max_thinking_tokens",
+        "rollout_max_answer_tokens",
+        "rollout_reasoning_end_token",
+        "reasoning_floor",
+        "reasoning_price_cap",
+        "carry_reasoning",
+    ):
+        assert forbidden not in cfg, (
+            f"Forbidden key {forbidden} present under rollout_thinking: false"
+        )
+    assert cfg["force_chat_template"] is True
+    assert (HALO_ROOT / cfg["chat_template"]).is_file()
+    assert cfg["environment_type"] == "hybrid_decompile"
+    assert cfg["use_chunked_grpo_logprobs"] is True
+    assert cfg["drop_degenerate_groups"] is True
+    assert cfg["scale_rewards"] == "batch"

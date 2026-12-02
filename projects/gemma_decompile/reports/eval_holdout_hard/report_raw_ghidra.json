@@ -1,0 +1,95 @@
+{
+  "mode": "raw_ghidra",
+  "model": "ghidra_headless",
+  "overall": {
+    "total": 24,
+    "compile_rate": 0.0,
+    "zero_warning_rate": 0.0,
+    "ghidra_clean_rate": 0.0,
+    "compiled_and_clean_rate": 0.0,
+    "pass_rate": 0.0,
+    "mean_reward": 0.0
+  },
+  "by_opt_level": {
+    "O3": {
+      "total": 24,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    }
+  },
+  "by_category": {
+    "hard_jumptable_fsm": {
+      "total": 6,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "hard_multi_func_tu": {
+      "total": 6,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "hard_simd_vectorized": {
+      "total": 6,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    },
+    "hard_struct_layout": {
+      "total": 6,
+      "compile_rate": 0.0,
+      "zero_warning_rate": 0.0,
+      "ghidra_clean_rate": 0.0,
+      "compiled_and_clean_rate": 0.0,
+      "pass_rate": 0.0,
+      "mean_reward": 0.0
+    }
+  },
+  "status_counts": {
+    "compile_failed": 24
+  },
+  "length_stats": {
+    "prompt_chars": {
+      "min": 4791,
+      "p50": 8234.5,
+      "p95": 15211.2,
+      "max": 19794,
+      "mean": 9320.8
+    },
+    "completion_chars": {
+      "min": 634,
+      "p50": 2477.5,
+      "p95": 8131.1,
+      "max": 9301,
+      "mean": 3295.2
+    },
+    "estimated_prompt_tokens": {
+      "min": 1198,
+      "p50": 2059.0,
+      "p95": 3802.8,
+      "max": 4949,
+      "mean": 2330.6
+    },
+    "estimated_completion_tokens": {
+      "min": 159,
+      "p50": 620.0,
+      "p95": 2033.0,
+      "max": 2326,
+      "mean": 824.2
+    }
+  }
+}
