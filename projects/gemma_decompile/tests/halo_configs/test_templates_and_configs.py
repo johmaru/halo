@@ -385,9 +385,11 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     assert "--report_to=none" in offline_cmd
 
     # Training container env prepends halo_compat for Halo 1.3.0 Gemma-4 runtime fixes
-    # and keeps TMPDIR on local /tmp (POSIX AF_UNIX sockets for datasets.map / Triton).
+    # and keeps TMPDIR / HF_DATASETS_CACHE on local /tmp (POSIX AF_UNIX + Arrow mmap).
     assert SHARED_CONTAINER_ENV["PYTHONPATH"].startswith(f"{REMOTE_HALO_COMPAT_DIR}:")
     assert SHARED_CONTAINER_ENV["TMPDIR"] == "/tmp"
+    assert SHARED_CONTAINER_ENV["HF_DATASETS_CACHE"] == "/tmp/hf_datasets"
+    assert SHARED_CONTAINER_ENV["HALO_DATASET_NUM_PROC"] == "1"
     # vLLM container env must preserve Dockerfile.vllm's /opt/vllm_patches:/opt/nccl_compat.
     assert VLLM_CONTAINER_ENV["PYTHONPATH"].startswith(VLLM_IMAGE_BASE_PYTHONPATH)
     assert f"{REMOTE_PROJECT_DIR}/src" in VLLM_CONTAINER_ENV["PYTHONPATH"]

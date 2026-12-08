@@ -97,8 +97,9 @@ DEFAULT_CONTAINER_ENV: dict[str, str] = {
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "CUDA_DEVICE_MAX_CONNECTIONS": "1",
     "HF_HOME": f"{BUCKET_MOUNT}/hf",
-    "HF_DATASETS_CACHE": f"{BUCKET_MOUNT}/hf/datasets",
+    "HF_DATASETS_CACHE": "/tmp/hf_datasets",
     "TMPDIR": "/tmp",
+    "HALO_DATASET_NUM_PROC": "1",
     "HALO_DATA_ROOT": BUCKET_MOUNT,
     "HALO_IN_CONTAINER": "1",
     "PYTHONPATH": f"{REMOTE_HALO_COMPAT_DIR}:{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
@@ -460,7 +461,7 @@ def build_container_script(
     force_sdpa = flavor.startswith("rtx-pro-6000")
 
     lines: list[str] = [
-        f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/hf/datasets {BUCKET_MOUNT}/checkpoints",
+        f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
         *build_git_sync_commands(repo_url=repo_url, branch=branch),
     ]
 
