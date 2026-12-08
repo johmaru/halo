@@ -384,8 +384,10 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     assert offline_cmd[:3] == ["torchrun", "--nproc_per_node=1", "scripts/training/grpo/offline.py"]
     assert "--report_to=none" in offline_cmd
 
-    # Training container env prepends halo_compat for Halo 1.3.0 Gemma-4 runtime fixes.
+    # Training container env prepends halo_compat for Halo 1.3.0 Gemma-4 runtime fixes
+    # and keeps TMPDIR on local /tmp (POSIX AF_UNIX sockets for datasets.map / Triton).
     assert SHARED_CONTAINER_ENV["PYTHONPATH"].startswith(f"{REMOTE_HALO_COMPAT_DIR}:")
+    assert SHARED_CONTAINER_ENV["TMPDIR"] == "/tmp"
     # vLLM container env must preserve Dockerfile.vllm's /opt/vllm_patches:/opt/nccl_compat.
     assert VLLM_CONTAINER_ENV["PYTHONPATH"].startswith(VLLM_IMAGE_BASE_PYTHONPATH)
     assert f"{REMOTE_PROJECT_DIR}/src" in VLLM_CONTAINER_ENV["PYTHONPATH"]

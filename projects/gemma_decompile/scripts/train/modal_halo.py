@@ -74,7 +74,7 @@ SHARED_CONTAINER_ENV: dict[str, str] = {
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "HF_HOME": f"{VOLUME_MOUNT}/hf",
     "HF_DATASETS_CACHE": f"{VOLUME_MOUNT}/hf/datasets",
-    "TMPDIR": f"{VOLUME_MOUNT}/tmp",
+    "TMPDIR": "/tmp",
     "HALO_DATA_ROOT": VOLUME_MOUNT,
     "HALO_IN_CONTAINER": "1",
 }

@@ -98,7 +98,7 @@ DEFAULT_CONTAINER_ENV: dict[str, str] = {
     "CUDA_DEVICE_MAX_CONNECTIONS": "1",
     "HF_HOME": f"{BUCKET_MOUNT}/hf",
     "HF_DATASETS_CACHE": f"{BUCKET_MOUNT}/hf/datasets",
-    "TMPDIR": f"{BUCKET_MOUNT}/tmp",
+    "TMPDIR": "/tmp",
     "HALO_DATA_ROOT": BUCKET_MOUNT,
     "HALO_IN_CONTAINER": "1",
     "PYTHONPATH": f"{REMOTE_HALO_COMPAT_DIR}:{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
@@ -460,7 +460,7 @@ def build_container_script(
     force_sdpa = flavor.startswith("rtx-pro-6000")
 
     lines: list[str] = [
-        f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/hf/datasets {BUCKET_MOUNT}/tmp {BUCKET_MOUNT}/checkpoints",
+        f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/hf/datasets {BUCKET_MOUNT}/checkpoints",
         *build_git_sync_commands(repo_url=repo_url, branch=branch),
     ]
 

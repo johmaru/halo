@@ -52,6 +52,7 @@ def test_smoke_sft_command_construction_defaults() -> None:
 
     env_map = _extract_env_map(cmd)
     assert env_map["HF_HOME"] == "/outputs/hf"
+    assert env_map["TMPDIR"] == "/tmp"
     assert env_map["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert env_map["HALO_IN_CONTAINER"] == "1"
     assert (
@@ -64,6 +65,7 @@ def test_smoke_sft_command_construction_defaults() -> None:
     script = cmd[sep_idx + 5]
 
     assert "set -x" not in script
+    assert "/outputs/tmp" not in script
     assert "https://github.com/johmaru/halo-private.git" in script
     assert '"work"' in script
     assert '"sparse-checkout", "set", proj' in script
