@@ -8,18 +8,22 @@ import os
 import random
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from prompts.decompile import build_decompile_messages, build_user_prompt
 from verifier.models import VerificationTask, VerifierConfig
 from verifier.verifier import CVerifier
 
 from scripts.eval_baseline.evaluate import load_jsonl_dataset
 
 from .endpoint import validate_open_weight_model
-from .generate_rollouts import format_clean_fenced_c, has_thought_markers
+from .generate_rollouts import (
+    build_rollout_messages,
+    extract_visible_fallback_text,
+    format_clean_fenced_c,
+    has_thought_markers,
+)
 from .leak_gate import (
     DEFAULT_HOLDOUT_MANIFESTS,
     assert_no_holdout_leaks,
@@ -27,6 +31,7 @@ from .leak_gate import (
 )
 
 _C_FENCE_BLOCK_RE = re.compile(r"```c[ \t]*\r?\n(.*?)```", re.DOTALL)
+DEFAULT_MAX_PROMPT_CHARS = 24000
 
 
 def _atomic_write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
@@ -95,9 +100,80 @@ def split_func_ids_by_category(
     return train_ids, val_ids
 
 
+def _normalize_chat_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """Return strictly ``{"role": str, "content": str}`` dicts for PyArrow struct parity."""
+    return [
+        {
+            "role": str(msg["role"]),
+            "content": str(msg["content"]),
+        }
+        for msg in messages
+    ]
+
+
+def load_split_manifest(path: Path) -> tuple[set[str], set[str]]:
+    """Load and validate pinned disjoint ``train_func_ids`` and ``val_func_ids`` sets."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Split manifest not found: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Split manifest must be a JSON object: {path}")
+    raw_train = raw.get("train_func_ids")
+    raw_val = raw.get("val_func_ids")
+    if not isinstance(raw_train, list) or not isinstance(raw_val, list):
+        raise ValueError(
+            f"Split manifest must contain list fields 'train_func_ids' and 'val_func_ids': {path}"
+        )
+    train_ids = {str(fid).strip() for fid in raw_train if str(fid).strip()}
+    val_ids = {str(fid).strip() for fid in raw_val if str(fid).strip()}
+    if not train_ids or not val_ids:
+        raise ValueError(f"Split manifest has empty train or val func_id set: {path}")
+    overlap = train_ids & val_ids
+    if overlap:
+        raise ValueError(
+            f"Split manifest train/val overlap detected ({len(overlap)} funcs): "
+            f"{sorted(overlap)[:5]}"
+        )
+    return train_ids, val_ids
+
+
+def _select_student_completion_text(
+    rec: Mapping[str, Any],
+    *,
+    preserve_raw_response: bool,
+) -> str:
+    """Select completion text for one Offline GRPO rollout sample.
+
+    When ``preserve_raw_response`` is True, keep the full ``raw_response.strip()``
+    (preserving pre-fence analysis alongside the C code block) unless thought
+    markers leaked or ``raw_response`` is empty, in which case fall back cleanly
+    to visible non-thinking text (never stripped ``clean_fenced_c``).
+    """
+    if preserve_raw_response:
+        raw = str(rec.get("raw_response") or "").strip()
+        if raw and not has_thought_markers(raw):
+            return raw
+        fallback = str(rec.get("visible_fallback_text") or "").strip()
+        if not fallback and raw:
+            fallback = extract_visible_fallback_text(raw)
+        if fallback and not has_thought_markers(fallback):
+            return fallback
+        return " "
+    comp_text = (
+        str(rec.get("clean_fenced_c") or "").strip()
+        or str(rec.get("visible_fallback_text") or "").strip()
+        or " "
+    )
+    if has_thought_markers(comp_text):
+        return " "
+    return comp_text
+
+
 def _validate_teacher_clean_rollout(rec: dict[str, Any]) -> tuple[str, str] | None:
     """Return ``(clean_fenced_c, model_name)`` if a teacher rollout is clean reward == 1.0."""
     if rec.get("api_error"):
+        return None
+    if rec.get("truncated") or str(rec.get("finish_reason") or "").strip().lower() == "length":
         return None
     if float(rec.get("reward", 0.0)) != 1.0:
         return None
@@ -289,6 +365,10 @@ def _render_summary_markdown(summary: dict[str, Any]) -> str:
                 f"val=`{off['val_rows']}`, total=`{off['total_rows']}`"
             ),
             f"- Teacher-Anchored Groups (`max(student) < 1.0`): `{off['anchored_groups']}`",
+            f"- Partial-Credit Groups (`max(reward) < 1.0`): `{off.get('partial_credit_groups', 0)}`",
+            f"- Preserve Raw Response: `{off.get('preserve_raw_response', False)}`",
+            f"- Require Perfect in Group: `{off.get('require_perfect', True)}`",
+            f"- Dropped (prompt > max_prompt_chars): `{off.get('dropped_max_prompt_chars', 0)}`",
             f"- Dropped (insufficient samples < K): `{off['dropped_insufficient_samples']}`",
             (
                 "- Dropped (`max < 1.0` & no Teacher 1.0 anchor): "
@@ -313,11 +393,16 @@ def build_halo_datasets(
     teacher_rollouts_path: Path | None = None,
     student_rollouts_path: Path | None = None,
     manifest_paths: Sequence[Path] = DEFAULT_HOLDOUT_MANIFESTS,
+    split_manifest_path: Path | None = None,
     val_ratio: float = 0.10,
     seed: int = 42,
     allow_reference_fallback: bool = False,
     group_size: int = 6,
     anchor_teacher: bool = True,
+    require_perfect: bool | None = None,
+    preserve_raw_response: bool = False,
+    only_offline_grpo: bool = False,
+    max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
     export_hf_datasets: bool = True,
     require_hf_datasets: bool = False,
     compiler: str | None = None,
@@ -330,13 +415,30 @@ def build_halo_datasets(
         raise ValueError(f"No tasks loaded from {tasks_path}")
     if group_size < 2:
         raise ValueError(f"group_size must be >= 2, got {group_size}")
+    if max_prompt_chars < 0:
+        raise ValueError(f"max_prompt_chars must be >= 0, got {max_prompt_chars}")
+
+    effective_require_perfect = anchor_teacher if require_perfect is None else bool(require_perfect)
 
     gate = assert_no_holdout_leaks(tasks, manifest_paths=manifest_paths, check_internal_dups=False)
-    train_ids, val_ids = split_func_ids_by_category(tasks, val_ratio=val_ratio, seed=seed)
+    task_fids = {str(row["func_id"]) for row in tasks}
+    if split_manifest_path is not None:
+        manifest_train_ids, manifest_val_ids = load_split_manifest(split_manifest_path)
+        unknown_fids = task_fids - (manifest_train_ids | manifest_val_ids)
+        if unknown_fids:
+            raise ValueError(
+                f"Tasks contain {len(unknown_fids)} func_id(s) absent from split manifest "
+                f"{split_manifest_path}: {sorted(unknown_fids)[:5]}"
+            )
+        train_ids = manifest_train_ids
+        val_ids = manifest_val_ids
+    else:
+        train_ids, val_ids = split_func_ids_by_category(tasks, val_ratio=val_ratio, seed=seed)
 
+    load_teacher = (not only_offline_grpo) or anchor_teacher
     teacher_rollouts = (
         load_jsonl_dataset(teacher_rollouts_path)
-        if teacher_rollouts_path is not None and teacher_rollouts_path.is_file()
+        if load_teacher and teacher_rollouts_path is not None and teacher_rollouts_path.is_file()
         else []
     )
     student_rollouts = (
@@ -427,12 +529,16 @@ def build_halo_datasets(
     for recs in student_by_key.values():
         recs.sort(key=lambda r: int(r.get("sample_index", 0)))
 
-    verifier = CVerifier(
-        VerifierConfig(
-            compiler=compiler,
-            compile_timeout_s=compile_timeout_s,
-            run_timeout_s=run_timeout_s,
+    verifier = (
+        CVerifier(
+            VerifierConfig(
+                compiler=compiler,
+                compile_timeout_s=compile_timeout_s,
+                run_timeout_s=run_timeout_s,
+            )
         )
+        if allow_reference_fallback and not only_offline_grpo
+        else None
     )
 
     sft_train: list[dict[str, Any]] = []
@@ -447,96 +553,100 @@ def build_halo_datasets(
     offline_train: list[dict[str, Any]] = []
     offline_val: list[dict[str, Any]] = []
     off_anchored_cnt = 0
+    off_partial_credit_cnt = 0
+    off_drop_max_prompt_chars = 0
     off_drop_insuff = 0
     off_drop_no_anchor = 0
     off_drop_zero_var = 0
     off_spreads: list[float] = []
+    off_max_prompt_chars_kept = 0
 
     env_train: list[dict[str, Any]] = []
     env_val: list[dict[str, Any]] = []
 
-    max_prompt_chars = 0
+    observed_max_prompt_chars = 0
     category_counts: dict[str, int] = defaultdict(int)
 
     for task in sorted(tasks, key=lambda r: (str(r["func_id"]), str(r.get("opt_level", "")))):
         fid = str(task["func_id"])
         opt = str(task.get("opt_level", ""))
         cat = str(task.get("category", ""))
-        sym = str(task["symbol_name"])
+        sym = str(task.get("symbol_name", ""))
         key = (fid, opt)
         is_val = fid in val_ids
         category_counts[cat] += 1
 
-        prompt_msgs = build_decompile_messages(
-            symbol_name=sym,
-            asm=str(task["asm"]),
-            ghidra_pseudo_c=str(task["ghidra_pseudo_c"]),
-        )
-        user_content = build_user_prompt(
-            symbol_name=sym,
-            asm=str(task["asm"]),
-            ghidra_pseudo_c=str(task["ghidra_pseudo_c"]),
-        )
-        max_prompt_chars = max(max_prompt_chars, len(prompt_msgs[0]["content"]) + len(user_content))
+        prompt_msgs = _normalize_chat_messages(build_rollout_messages(task))
+        prompt_chars = sum(len(m["content"]) for m in prompt_msgs)
+        observed_max_prompt_chars = max(observed_max_prompt_chars, prompt_chars)
 
-        # 1. Environmental GRPO row (self-contained context for DecompileEnvironment)
-        env_row = {
-            "prompt": [{"role": "user", "content": user_content}],
-            "func_id": fid,
-            "symbol_name": sym,
-            "shared_header": str(task.get("shared_header") or ""),
-            "test_harness": str(task["test_harness"]),
-            "expected_tests": int(task["expected_tests"]),
-            "opt_level": opt,
-            "category": cat,
-            "teacher_model": str(task.get("teacher_model") or primary_teacher_model),
-        }
-        (env_val if is_val else env_train).append(env_row)
-
-        # 2. SFT row
         teacher_best = best_teacher_by_key.get(key)
-        if teacher_best is not None:
-            fenced_c, t_model = teacher_best
-            chosen_t_model = t_model or primary_teacher_model
-            sft_row = {
-                "messages": [*prompt_msgs, {"role": "assistant", "content": fenced_c}],
+
+        if not only_offline_grpo:
+            user_content = next(
+                (m["content"] for m in prompt_msgs if m["role"] == "user"),
+                "",
+            )
+            # 1. Environmental GRPO row (self-contained context for DecompileEnvironment)
+            env_row = {
+                "prompt": [{"role": "user", "content": user_content}],
                 "func_id": fid,
+                "symbol_name": sym,
+                "shared_header": str(task.get("shared_header") or ""),
+                "test_harness": str(task["test_harness"]),
+                "expected_tests": int(task["expected_tests"]),
                 "opt_level": opt,
                 "category": cat,
-                "source": "teacher",
-                "teacher_model": chosen_t_model,
+                "teacher_model": str(task.get("teacher_model") or primary_teacher_model),
             }
-            (sft_val if is_val else sft_train).append(sft_row)
-            sft_teacher_cnt += 1
-            sft_by_teacher_model[chosen_t_model or "unknown"] += 1
-            sft_by_category_cnt[cat] += 1
-            if t_model and t_model in rollout_stats_raw:
-                rollout_stats_raw[t_model]["sft_selected_rows"] += 1
-        elif allow_reference_fallback:
-            fb_c, _fb_err = validate_reference_fallback(task, verifier)
-            if fb_c is not None:
-                fb_t_model = str(task.get("teacher_model") or primary_teacher_model)
+            (env_val if is_val else env_train).append(env_row)
+
+            # 2. SFT row
+            if teacher_best is not None:
+                fenced_c, t_model = teacher_best
+                chosen_t_model = t_model or primary_teacher_model
                 sft_row = {
-                    "messages": [*prompt_msgs, {"role": "assistant", "content": fb_c}],
+                    "messages": [*prompt_msgs, {"role": "assistant", "content": fenced_c}],
                     "func_id": fid,
                     "opt_level": opt,
                     "category": cat,
-                    "source": "reference_fallback",
-                    "teacher_model": fb_t_model,
+                    "source": "teacher",
+                    "teacher_model": chosen_t_model,
                 }
                 (sft_val if is_val else sft_train).append(sft_row)
-                sft_fallback_cnt += 1
-                sft_by_teacher_model[fb_t_model or "unknown"] += 1
+                sft_teacher_cnt += 1
+                sft_by_teacher_model[chosen_t_model or "unknown"] += 1
                 sft_by_category_cnt[cat] += 1
+                if t_model and t_model in rollout_stats_raw:
+                    rollout_stats_raw[t_model]["sft_selected_rows"] += 1
+            elif allow_reference_fallback and verifier is not None:
+                fb_c, _fb_err = validate_reference_fallback(task, verifier)
+                if fb_c is not None:
+                    fb_t_model = str(task.get("teacher_model") or primary_teacher_model)
+                    sft_row = {
+                        "messages": [*prompt_msgs, {"role": "assistant", "content": fb_c}],
+                        "func_id": fid,
+                        "opt_level": opt,
+                        "category": cat,
+                        "source": "reference_fallback",
+                        "teacher_model": fb_t_model,
+                    }
+                    (sft_val if is_val else sft_train).append(sft_row)
+                    sft_fallback_cnt += 1
+                    sft_by_teacher_model[fb_t_model or "unknown"] += 1
+                    sft_by_category_cnt[cat] += 1
+                else:
+                    sft_fallback_rejected_cnt += 1
+                    sft_skipped_cnt += 1
             else:
-                sft_fallback_rejected_cnt += 1
                 sft_skipped_cnt += 1
-        else:
-            sft_skipped_cnt += 1
 
         # 3. Offline GRPO row
-        s_group = student_by_key.get(key, [])
         if student_rollouts:
+            if max_prompt_chars > 0 and prompt_chars > max_prompt_chars:
+                off_drop_max_prompt_chars += 1
+                continue
+            s_group = student_by_key.get(key, [])
             if len(s_group) < group_size:
                 off_drop_insuff += 1
                 continue
@@ -546,20 +656,18 @@ def build_halo_datasets(
             s_models_in_group: list[str] = []
 
             for rec in chosen:
-                comp_text = (
-                    str(rec.get("clean_fenced_c") or "").strip()
-                    or str(rec.get("visible_fallback_text") or "").strip()
-                    or " "
+                comp_text = _select_student_completion_text(
+                    rec,
+                    preserve_raw_response=preserve_raw_response,
                 )
-                if has_thought_markers(comp_text):
-                    comp_text = " "
                 completions.append([{"role": "assistant", "content": comp_text}])
                 rewards.append(float(rec["reward"]))
                 if rec.get("model"):
                     s_models_in_group.append(str(rec["model"]))
 
             anchor_injected = False
-            replaced_idx: int | None = None
+            replaced_idx = -1
+            t_model = primary_teacher_model
             if max(rewards) < 1.0:
                 if anchor_teacher and teacher_best is not None:
                     fenced_c, t_model = teacher_best
@@ -569,18 +677,19 @@ def build_halo_datasets(
                     anchor_injected = True
                     replaced_idx = replace_idx
                     off_anchored_cnt += 1
-                else:
+                elif effective_require_perfect:
                     off_drop_no_anchor += 1
                     continue
-            else:
-                t_model = primary_teacher_model
 
             spread = max(rewards) - min(rewards)
-            if spread <= 1e-6:
+            if len(completions) < 2 or spread <= 1e-6:
                 off_drop_zero_var += 1
                 continue
 
+            if max(rewards) < 1.0:
+                off_partial_credit_cnt += 1
             off_spreads.append(spread)
+            off_max_prompt_chars_kept = max(off_max_prompt_chars_kept, prompt_chars)
             fallback_t_model = str(task.get("teacher_model") or primary_teacher_model)
             resolved_t_model = t_model if anchor_injected else fallback_t_model
             resolved_s_model = s_models_in_group[0] if s_models_in_group else primary_student_model
@@ -599,36 +708,42 @@ def build_halo_datasets(
             (offline_val if is_val else offline_train).append(off_row)
 
     # Assert strict func_id disjointness across all exported splits.
-    assert {r["func_id"] for r in env_train}.isdisjoint({r["func_id"] for r in env_val})
-    assert {r["func_id"] for r in sft_train}.isdisjoint({r["func_id"] for r in sft_val})
+    assert train_ids.isdisjoint(val_ids), "Train/val func_id overlap detected"
     assert {r["func_id"] for r in offline_train}.isdisjoint({r["func_id"] for r in offline_val})
+    if not only_offline_grpo:
+        assert {r["func_id"] for r in env_train}.isdisjoint({r["func_id"] for r in env_val})
+        assert {r["func_id"] for r in sft_train}.isdisjoint({r["func_id"] for r in sft_val})
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(
-        output_dir / "split_manifest.json",
-        {
-            "seed": seed,
-            "val_ratio": val_ratio,
-            "train_func_ids": sorted(train_ids),
-            "val_func_ids": sorted(val_ids),
-        },
-    )
 
-    _atomic_write_jsonl(output_dir / "env_grpo_train.jsonl", env_train)
-    _atomic_write_jsonl(output_dir / "env_grpo_val.jsonl", env_val)
-    _atomic_write_jsonl(output_dir / "sft_train.jsonl", sft_train)
-    _atomic_write_jsonl(output_dir / "sft_val.jsonl", sft_val)
     _atomic_write_jsonl(output_dir / "offline_grpo_train.jsonl", offline_train)
     _atomic_write_jsonl(output_dir / "offline_grpo_val.jsonl", offline_val)
 
     hf_saved: dict[str, bool] = {}
+    if not only_offline_grpo:
+        _atomic_write_json(
+            output_dir / "split_manifest.json",
+            {
+                "seed": seed,
+                "val_ratio": val_ratio,
+                "train_func_ids": sorted(train_ids),
+                "val_func_ids": sorted(val_ids),
+            },
+        )
+        _atomic_write_jsonl(output_dir / "env_grpo_train.jsonl", env_train)
+        _atomic_write_jsonl(output_dir / "env_grpo_val.jsonl", env_val)
+        _atomic_write_jsonl(output_dir / "sft_train.jsonl", sft_train)
+        _atomic_write_jsonl(output_dir / "sft_val.jsonl", sft_val)
+
+        if export_hf_datasets:
+            hf_saved["env_grpo_dataset"] = _save_hf_dataset_dict(
+                env_train, env_val, output_dir / "env_grpo_dataset", required=require_hf_datasets
+            )
+            hf_saved["sft_dataset"] = _save_hf_dataset_dict(
+                sft_train, sft_val, output_dir / "sft_dataset", required=require_hf_datasets
+            )
+
     if export_hf_datasets:
-        hf_saved["env_grpo_dataset"] = _save_hf_dataset_dict(
-            env_train, env_val, output_dir / "env_grpo_dataset", required=require_hf_datasets
-        )
-        hf_saved["sft_dataset"] = _save_hf_dataset_dict(
-            sft_train, sft_val, output_dir / "sft_dataset", required=require_hf_datasets
-        )
         hf_saved["offline_grpo_dataset"] = _save_hf_dataset_dict(
             offline_train,
             offline_val,
@@ -636,8 +751,50 @@ def build_halo_datasets(
             required=require_hf_datasets,
         )
 
-    sft_total = len(sft_train) + len(sft_val)
     off_total = len(offline_train) + len(offline_val)
+    active_train_funcs = len(train_ids & task_fids)
+    active_val_funcs = len(val_ids & task_fids)
+    offline_grpo_stats: dict[str, Any] = {
+        "group_size": group_size,
+        "anchor_teacher": anchor_teacher,
+        "require_perfect": effective_require_perfect,
+        "preserve_raw_response": preserve_raw_response,
+        "max_prompt_chars_limit": max_prompt_chars,
+        "max_prompt_chars_kept": off_max_prompt_chars_kept,
+        "train_rows": len(offline_train),
+        "val_rows": len(offline_val),
+        "total_rows": off_total,
+        "anchored_groups": off_anchored_cnt,
+        "partial_credit_groups": off_partial_credit_cnt,
+        "dropped_max_prompt_chars": off_drop_max_prompt_chars,
+        "dropped_insufficient_samples": off_drop_insuff,
+        "dropped_no_perfect_anchor": off_drop_no_anchor,
+        "dropped_zero_variance": off_drop_zero_var,
+        "mean_reward_spread": (sum(off_spreads) / len(off_spreads)) if off_spreads else 0.0,
+    }
+
+    if only_offline_grpo:
+        offline_summary: dict[str, Any] = {
+            "open_weight_policy": "permissive_open_weight_only",
+            "only_offline_grpo": True,
+            "teacher_model": primary_teacher_model,
+            "student_model": primary_student_model,
+            "holdout_functions_checked": gate.total_holdout_functions,
+            "split_manifest": str(split_manifest_path) if split_manifest_path is not None else None,
+            "total_functions": active_train_funcs + active_val_funcs,
+            "train_functions": active_train_funcs,
+            "val_functions": active_val_funcs,
+            "train_val_disjoint": train_ids.isdisjoint(val_ids),
+            "total_tasks": len(tasks),
+            "max_prompt_chars": observed_max_prompt_chars,
+            "est_max_prompt_tokens": (observed_max_prompt_chars // 3) + 64,
+            "offline_grpo": offline_grpo_stats,
+            "hf_datasets_exported": hf_saved,
+        }
+        _atomic_write_json(output_dir / "offline_grpo_summary.json", offline_summary)
+        return offline_summary
+
+    sft_total = len(sft_train) + len(sft_val)
     teacher_rollout_breakdown: dict[str, dict[str, Any]] = {}
     for model_name, raw_info in sorted(rollout_stats_raw.items()):
         task_clean_map = raw_info["task_clean"]
@@ -669,14 +826,14 @@ def build_halo_datasets(
         "teacher_rollout_breakdown": teacher_rollout_breakdown,
         "student_model": primary_student_model,
         "holdout_functions_checked": gate.total_holdout_functions,
-        "total_functions": len(train_ids) + len(val_ids),
-        "train_functions": len(train_ids),
-        "val_functions": len(val_ids),
+        "total_functions": active_train_funcs + active_val_funcs,
+        "train_functions": active_train_funcs,
+        "val_functions": active_val_funcs,
         "train_val_disjoint": train_ids.isdisjoint(val_ids),
         "total_tasks": len(tasks),
         "category_task_counts": dict(sorted(category_counts.items())),
-        "max_prompt_chars": max_prompt_chars,
-        "est_max_prompt_tokens": (max_prompt_chars // 3) + 64,
+        "max_prompt_chars": observed_max_prompt_chars,
+        "est_max_prompt_tokens": (observed_max_prompt_chars // 3) + 64,
         "sft": {
             "train_rows": len(sft_train),
             "val_rows": len(sft_val),
@@ -690,18 +847,7 @@ def build_halo_datasets(
             "skipped_count": sft_skipped_cnt,
             "allow_reference_fallback": allow_reference_fallback,
         },
-        "offline_grpo": {
-            "group_size": group_size,
-            "anchor_teacher": anchor_teacher,
-            "train_rows": len(offline_train),
-            "val_rows": len(offline_val),
-            "total_rows": off_total,
-            "anchored_groups": off_anchored_cnt,
-            "dropped_insufficient_samples": off_drop_insuff,
-            "dropped_no_perfect_anchor": off_drop_no_anchor,
-            "dropped_zero_variance": off_drop_zero_var,
-            "mean_reward_spread": (sum(off_spreads) / len(off_spreads)) if off_spreads else 0.0,
-        },
+        "offline_grpo": offline_grpo_stats,
         "env_grpo": {
             "train_rows": len(env_train),
             "val_rows": len(env_val),
@@ -755,6 +901,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Holdout manifests enforced by the leak gate.",
     )
     parser.add_argument(
+        "--split-manifest",
+        type=Path,
+        default=None,
+        help="Optional split_manifest.json to pin exact train/val func_id splits.",
+    )
+    parser.add_argument(
         "--val-ratio",
         type=float,
         default=0.10,
@@ -779,6 +931,41 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="When Student max(reward) < 1.0, replace lowest sample with Teacher 1.0.",
+    )
+    parser.add_argument(
+        "--require-perfect",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Require max(reward) >= 1.0 in each Offline GRPO group after optional teacher "
+            "anchoring (default: True when --anchor-teacher, False when --no-anchor-teacher)."
+        ),
+    )
+    parser.add_argument(
+        "--preserve-raw-response",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Preserve full student raw_response.strip() (including pre-fence analysis) "
+            "for Offline GRPO completions instead of clean_fenced_c."
+        ),
+    )
+    parser.add_argument(
+        "--only-offline-grpo",
+        action="store_true",
+        help=(
+            "Build ONLY offline_grpo_{train,val}.jsonl, offline_grpo_dataset/, and "
+            "offline_grpo_summary.json without overwriting SFT, Env GRPO, or split_manifest."
+        ),
+    )
+    parser.add_argument(
+        "--max-prompt-chars",
+        type=int,
+        default=DEFAULT_MAX_PROMPT_CHARS,
+        help=(
+            "Drop Offline GRPO rows whose total prompt characters exceed this limit "
+            f"(default: {DEFAULT_MAX_PROMPT_CHARS}; 0 disables)."
+        ),
     )
     parser.add_argument(
         "--export-hf-datasets",
@@ -808,25 +995,41 @@ def main(argv: list[str] | None = None) -> int:
         teacher_rollouts_path=args.teacher_rollouts,
         student_rollouts_path=args.student_rollouts,
         manifest_paths=args.manifests,
+        split_manifest_path=args.split_manifest,
         val_ratio=args.val_ratio,
         seed=args.seed,
         allow_reference_fallback=args.allow_reference_fallback,
         group_size=args.group_size,
         anchor_teacher=args.anchor_teacher,
+        require_perfect=args.require_perfect,
+        preserve_raw_response=args.preserve_raw_response,
+        only_offline_grpo=args.only_offline_grpo,
+        max_prompt_chars=args.max_prompt_chars,
         export_hf_datasets=args.export_hf_datasets,
         require_hf_datasets=args.require_hf_datasets,
         compiler=args.compiler,
         compile_timeout_s=args.compile_timeout,
         run_timeout_s=args.run_timeout,
     )
-    print(  # noqa: T201
-        f"Built Halo datasets in {args.output_dir}: "
-        f"SFT={summary['sft']['total_rows']} "
-        f"(fallback_ratio={summary['sft']['fallback_ratio']:.4f}), "
-        f"OfflineGRPO={summary['offline_grpo']['total_rows']} "
-        f"(anchored={summary['offline_grpo']['anchored_groups']}), "
-        f"EnvGRPO={summary['env_grpo']['train_rows']}+{summary['env_grpo']['val_rows']}"
-    )
+    if args.only_offline_grpo:
+        off = summary["offline_grpo"]
+        print(  # noqa: T201
+            f"Built Offline GRPO dataset in {args.output_dir}: "
+            f"train={off['train_rows']} val={off['val_rows']} total={off['total_rows']} "
+            f"(partial_credit={off['partial_credit_groups']}, "
+            f"anchored={off['anchored_groups']}, "
+            f"dropped_prompt_len={off['dropped_max_prompt_chars']}, "
+            f"dropped_zero_var={off['dropped_zero_variance']})"
+        )
+    else:
+        print(  # noqa: T201
+            f"Built Halo datasets in {args.output_dir}: "
+            f"SFT={summary['sft']['total_rows']} "
+            f"(fallback_ratio={summary['sft']['fallback_ratio']:.4f}), "
+            f"OfflineGRPO={summary['offline_grpo']['total_rows']} "
+            f"(anchored={summary['offline_grpo']['anchored_groups']}), "
+            f"EnvGRPO={summary['env_grpo']['train_rows']}+{summary['env_grpo']['val_rows']}"
+        )
     return 0
 
 

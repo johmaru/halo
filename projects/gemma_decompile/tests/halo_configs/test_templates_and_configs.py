@@ -32,6 +32,7 @@ from scripts.train.modal_halo import (
     build_sft_command,
     build_student_rollout_command,
     build_vllm_serve_command,
+    is_hub_repo_id,
     push_checkpoint_to_private_hub,
     resolve_latest_checkpoint_dir,
 )
@@ -224,7 +225,7 @@ def test_halo_configs_warmup_steps_merged_handoff_and_valid_parser_keys() -> Non
 
     _, off_e4b = _load_yaml("offline_grpo_gemma4_e4b_lora.yaml")
     env_raw, env_e4b = _load_yaml("env_grpo_gemma4_e4b_lora.yaml")
-    assert off_e4b["model_name_or_path"] == "checkpoints/sft-gemma4-e4b-merged"
+    assert off_e4b["model_name_or_path"] == "google/gemma-4-E4B-it"
     assert env_e4b["model_name_or_path"] == "checkpoints/sft-gemma4-e4b-merged"
     assert not str(off_e4b["model_name_or_path"]).endswith("-lora")
     assert "vllm serve checkpoints/sft-gemma4-e4b-merged" in env_raw
@@ -284,12 +285,102 @@ def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
     for filename in ("offline_grpo_gemma4_e4b_lora.yaml", "offline_grpo_gemma4_26b_a4b_ep.yaml"):
         _, cfg = _load_yaml(filename)
         assert cfg["max_prompt_length"] == 14336
-        assert cfg["max_completion_length"] == 6144
         assert cfg["use_chunked_grpo_logprobs"] is True
         assert cfg["drop_degenerate_groups"] is True
         assert cfg["loss_type"] == "dapo"
         assert cfg["remove_unused_columns"] is False
         assert "chat_template" not in cfg
+        if filename == "offline_grpo_gemma4_e4b_lora.yaml":
+            assert cfg["model_name_or_path"] == "google/gemma-4-E4B-it"
+            assert cfg["max_completion_length"] == 8256
+            assert cfg["kl_beta"] == pytest.approx(0.04)
+            assert cfg["generate_eval_examples"] is False
+            assert "num_eval_examples" not in cfg
+        else:
+            assert cfg["max_completion_length"] == 6144
+
+
+def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs() -> None:
+    """Validate every key in offline_grpo_gemma4_e4b_lora.yaml against Halo's OfflineGRPO dataclasses."""
+    _, cfg = _load_yaml("offline_grpo_gemma4_e4b_lora.yaml")
+
+    def _collect_dataclass_fields(rel_path: str) -> tuple[set[str], set[str]]:
+        tree = ast.parse((HALO_ROOT / rel_path).read_text(encoding="utf-8"))
+        init_fields: set[str] = set()
+        non_init_fields: set[str] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if not (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)):
+                    continue
+                is_init_false = False
+                if isinstance(item.value, ast.Call):
+                    for kw in item.value.keywords:
+                        if (
+                            kw.arg == "init"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is False
+                        ):
+                            is_init_false = True
+                if is_init_false:
+                    non_init_fields.add(item.target.id)
+                else:
+                    init_fields.add(item.target.id)
+        return init_fields, non_init_fields
+
+    offline_init, offline_non_init = _collect_dataclass_fields("halo/configs/grpo_offline.py")
+    grpo_init, _ = _collect_dataclass_fields("halo/configs/grpo.py")
+    script_init, _ = _collect_dataclass_fields("halo/configs/script_arguments.py")
+    parallel_init, _ = _collect_dataclass_fields("halo/configs/parallelism_arguments.py")
+
+    # Confirm key OfflineGRPOConfig / OfflineGRPOScriptArguments contracts directly from Halo source.
+    assert "kl_beta" in offline_init
+    assert "max_prompt_length" in offline_init
+    assert "max_completion_length" in offline_init
+    assert "drop_degenerate_groups" in offline_init
+    assert "loss_type" in offline_init
+    assert "max_length" in offline_non_init
+    assert "max_length" not in cfg, "OfflineGRPOConfig.max_length is init=False and must not be in YAML"
+    assert "generate_eval_examples" in script_init
+    assert "num_eval_examples" in script_init
+    if cfg.get("generate_eval_examples") is False:
+        assert "num_eval_examples" not in cfg, "Halo rejects num_eval_examples when generate_eval_examples is false"
+
+    # Standard TRL ModelConfig + Transformers TrainingArguments fields accepted by OfflineGRPO parser.
+    inherited_fields: set[str] = {
+        "model_name_or_path",
+        "attn_implementation",
+        "use_peft",
+        "lora_r",
+        "lora_alpha",
+        "lora_dropout",
+        "lora_target_modules",
+        "per_device_train_batch_size",
+        "per_device_eval_batch_size",
+        "num_train_epochs",
+        "gradient_accumulation_steps",
+        "gradient_checkpointing",
+        "learning_rate",
+        "weight_decay",
+        "lr_scheduler_type",
+        "warmup_steps",
+        "output_dir",
+        "save_steps",
+        "eval_strategy",
+        "eval_steps",
+        "save_total_limit",
+        "save_only_model",
+        "logging_steps",
+        "logging_first_step",
+        "report_to",
+        "dataloader_num_workers",
+        "remove_unused_columns",
+        "dataloader_drop_last",
+    }
+    allowed_keys = offline_init | grpo_init | script_init | parallel_init | inherited_fields
+    unknown = sorted(set(cfg.keys()) - allowed_keys)
+    assert not unknown, f"offline_grpo_gemma4_e4b_lora.yaml has invalid OfflineGRPO keys: {unknown}"
 
 
 @pytest.mark.parametrize("filename", DENSE_E4B_CONFIGS)
@@ -367,12 +458,19 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     assert "--halo-dir" in merge_cmd and "/workspace" in merge_cmd
     assert "--streaming" in merge_cmd
 
+    assert is_hub_repo_id("google/gemma-4-E4B-it") is True
+    assert is_hub_repo_id("johmaru/gemma4-e4b-decompile-sft-merged") is True
+    assert is_hub_repo_id("/mnt/halo/checkpoints/sft-gemma4-e4b-merged") is False
+
     vllm_cmd = build_vllm_serve_command(
-        model_dir="/mnt/halo/checkpoints/sft-gemma4-e4b-merged",
-        served_model_name="gemma-4-e4b-sft-merged",
+        model_dir="google/gemma-4-E4B-it",
+        served_model_name="gemma-4-e4b-base",
     )
     assert vllm_cmd[:2] == ["vllm", "serve"]
     assert "--chat-template" in vllm_cmd
+    assert "--dtype" in vllm_cmd and vllm_cmd[vllm_cmd.index("--dtype") + 1] == "bfloat16"
+    assert "--max-model-len" in vllm_cmd and vllm_cmd[vllm_cmd.index("--max-model-len") + 1] == "32768"
+    assert "--enable-prefix-caching" in vllm_cmd
 
     rollout_cmd = build_student_rollout_command(
         tasks_path="/mnt/halo/data/tasks.jsonl",
@@ -380,9 +478,15 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     )
     assert "--mode" in rollout_cmd and "student" in rollout_cmd
     assert "--student-n-samples" in rollout_cmd and "6" in rollout_cmd
+    assert "--student-max-tokens" in rollout_cmd and rollout_cmd[rollout_cmd.index("--student-max-tokens") + 1] == "8192"
+    assert "--concurrency" in rollout_cmd and rollout_cmd[rollout_cmd.index("--concurrency") + 1] == "64"
+    assert "--student-top-p" in rollout_cmd and rollout_cmd[rollout_cmd.index("--student-top-p") + 1] == "0.95"
+    assert "--student-top-k" in rollout_cmd and rollout_cmd[rollout_cmd.index("--student-top-k") + 1] == "64"
+    assert "--run-timeout" in rollout_cmd and rollout_cmd[rollout_cmd.index("--run-timeout") + 1] == "2.0"
 
-    offline_cmd = build_offline_grpo_command(model_dir="/mnt/halo/checkpoints/sft-gemma4-e4b-merged")
+    offline_cmd = build_offline_grpo_command()
     assert offline_cmd[:3] == ["torchrun", "--nproc_per_node=1", "scripts/training/grpo/offline.py"]
+    assert "--model_name_or_path=google/gemma-4-E4B-it" in offline_cmd
     assert "--report_to=none" in offline_cmd
 
     # Training container env prepends halo_compat for Halo 1.3.0 Gemma-4 runtime fixes
@@ -399,6 +503,10 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     assert "MODAL_IMAGE_BUILDER_VERSION=2025.06" in modal_src
     assert "cwd=REMOTE_PROJECT_DIR" in modal_src
     assert "hub_model_id: str = \"\"" in modal_src
+    assert 'dir="/tmp"' in modal_src
+    assert 'dir=f"{VOLUME_MOUNT}/tmp"' not in modal_src
+    assert "if not is_hub_repo_id(model_dir) and not Path(model_dir).is_dir():" in modal_src
+    assert "Merging Stage-2 Offline GRPO LoRA adapters:" in modal_src
 
 
 def test_resolve_latest_checkpoint_and_adapter_dir(tmp_path: Path) -> None:

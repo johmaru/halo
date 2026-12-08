@@ -29,7 +29,11 @@ from scripts.train_prep.endpoint import (
     resolve_api_key,
     validate_open_weight_model,
 )
-from scripts.train_prep.generate_rollouts import _sample_single_rollout, build_rollout_messages
+from scripts.train_prep.generate_rollouts import (
+    _sample_single_rollout,
+    build_rollout_messages,
+    collect_student_rollouts,
+)
 from scripts.train_prep.leak_gate import (
     DEFAULT_HOLDOUT_MANIFESTS,
     HoldoutLeakGate,
@@ -629,6 +633,161 @@ def test_generate_rollouts_prepends_system_prompt_for_env_grpo_rows(
         verifier=CVerifier(),
     )
     assert rec["api_error"] == ""
+    assert rec["finish_reason"] is None
+    assert rec["truncated"] is False
     assert len(captured_messages) == 1
     assert captured_messages[0][0] == {"role": "system", "content": SYSTEM_PROMPT}
     assert captured_messages[0][1] == {"role": "user", "content": "Decompile tr_demo_fn"}
+
+
+def test_generate_rollouts_finish_reason_and_truncation_reward_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    passing_harness = (
+        '#include <stdint.h>\n#include "halo_harness.h"\n'
+        "extern uint32_t tr_trunc_fn(uint32_t x);\n"
+        "int main(int argc, char **argv) {\n"
+        "    HALO_TEST_INIT(argc, argv);\n"
+        "    HALO_CHECK(tr_trunc_fn(0U) == 7U);\n"
+        "    HALO_CHECK(tr_trunc_fn(5U) == 12U);\n"
+        "    HALO_TEST_FINISH();\n"
+        "}\n"
+    )
+    row: dict[str, Any] = {
+        "func_id": "tr_trunc_01",
+        "symbol_name": "tr_trunc_fn",
+        "opt_level": "O2",
+        "category": "train_core_zero_warn",
+        "prompt": [{"role": "user", "content": "Decompile tr_trunc_fn"}],
+        "test_harness": passing_harness,
+        "expected_tests": 2,
+    }
+    valid_reply = (
+        "Let's analyze the assembly step by step.\n\n"
+        "```c\n"
+        "#include <stdint.h>\n"
+        "uint32_t tr_trunc_fn(uint32_t x) {\n"
+        "    return x + 7U;\n"
+        "}\n"
+        "```\n"
+        "Additional commentary cut off at max_tokens..."
+    )
+    cfg = OpenAIChatConfig(base_url="http://127.0.0.1:8000/v1", model="google/gemma-4-E4B-it")
+    verifier = CVerifier()
+
+    # 1. Normal completion ("stop"): scores full 1.0 and persists finish_reason.
+    monkeypatch.setattr(
+        "scripts.train_prep.generate_rollouts.call_chat_completion",
+        lambda _m, _c: ChatCompletionOutput(
+            raw_response_text=valid_reply,
+            prompt_tokens=120,
+            completion_tokens=45,
+            finish_reason="stop",
+        ),
+    )
+    rec_stop = _sample_single_rollout(
+        row, role="student", sample_index=0, chat_config=cfg, verifier=verifier
+    )
+    assert rec_stop["finish_reason"] == "stop"
+    assert rec_stop["truncated"] is False
+    assert rec_stop["reward"] == 1.0
+    assert rec_stop["perfect_clean"] is True
+
+    # 2. Truncated completion ("length"): MUST force reward == 0.0 and perfect_clean == False
+    # even though extractor found the valid closed ```c ... ``` block earlier in the output.
+    monkeypatch.setattr(
+        "scripts.train_prep.generate_rollouts.call_chat_completion",
+        lambda _m, _c: ChatCompletionOutput(
+            raw_response_text=valid_reply,
+            prompt_tokens=120,
+            completion_tokens=8192,
+            finish_reason="length",
+        ),
+    )
+    rec_trunc = _sample_single_rollout(
+        row, role="student", sample_index=1, chat_config=cfg, verifier=verifier
+    )
+    assert rec_trunc["finish_reason"] == "length"
+    assert rec_trunc["truncated"] is True
+    assert rec_trunc["compiled"] is True
+    assert rec_trunc["passed_cases"] == 2
+    assert rec_trunc["reward"] == 0.0
+    assert rec_trunc["perfect_clean"] is False
+
+    # 3. API error: finish_reason persists as None without crashing.
+    def _raise_err(_m: list[dict[str, str]], _c: OpenAIChatConfig) -> ChatCompletionOutput:
+        raise RuntimeError("simulated timeout")
+
+    monkeypatch.setattr("scripts.train_prep.generate_rollouts.call_chat_completion", _raise_err)
+    rec_err = _sample_single_rollout(
+        row, role="student", sample_index=2, chat_config=cfg, verifier=verifier
+    )
+    assert rec_err["api_error"] == "simulated timeout"
+    assert rec_err["finish_reason"] is None
+    assert rec_err["truncated"] is False
+    assert rec_err["reward"] == 0.0
+    assert rec_err["perfect_clean"] is False
+
+
+def test_generate_rollouts_harness_error_scores_cleanly_without_crashing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate a _Bool ABI mismatch emitting malformed `CASE <nonce> 1 254` to the harness file.
+    bad_harness = (
+        '#include <stdint.h>\n#include "halo_harness.h"\n'
+        "extern uint32_t tr_abi_fn(uint32_t x);\n"
+        "int main(int argc, char **argv) {\n"
+        "    HALO_TEST_INIT(argc, argv);\n"
+        "    uint32_t v = tr_abi_fn(1U);\n"
+        '    fprintf(_halo_out, "CASE %s 1 %u\\n", _halo_nonce, (unsigned)v);\n'
+        "    HALO_TEST_FINISH();\n"
+        "}\n"
+    )
+    task_row: dict[str, Any] = {
+        "func_id": "tr_abi_err_01",
+        "symbol_name": "tr_abi_fn",
+        "opt_level": "O3",
+        "category": "train_state_machine",
+        "prompt": [{"role": "user", "content": "Decompile tr_abi_fn"}],
+        "test_harness": bad_harness,
+        "expected_tests": 1,
+    }
+
+    monkeypatch.setattr(
+        "scripts.train_prep.generate_rollouts.call_chat_completion",
+        lambda _m, _c: ChatCompletionOutput(
+            raw_response_text=(
+                "Analysis before code.\n"
+                "```c\n#include <stdint.h>\n"
+                "uint32_t tr_abi_fn(uint32_t x) { return x + 253U; }\n```"
+            ),
+            prompt_tokens=90,
+            completion_tokens=30,
+            finish_reason="stop",
+        ),
+    )
+    out_path = tmp_path / "rollouts_student.jsonl"
+    recs = collect_student_rollouts(
+        [task_row],
+        endpoint_spec=EndpointSpec(
+            base_url="http://127.0.0.1:8000/v1",
+            model="google/gemma-4-E4B-it",
+        ),
+        output_path=out_path,
+        n_samples=2,
+        concurrency=2,
+        verifier=CVerifier(),
+    )
+    assert len(recs) == 2
+    persisted = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+    assert len(persisted) == 2
+    for rec in persisted:
+        assert rec["api_error"] == ""
+        assert rec["finish_reason"] == "stop"
+        assert rec["truncated"] is False
+        assert rec["status"] == "harness_error"
+        assert rec["compiled"] is True
+        assert rec["passed_cases"] == 0
+        assert rec["reward"] == pytest.approx(0.40)
+        assert rec["perfect_clean"] is False

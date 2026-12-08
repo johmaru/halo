@@ -62,7 +62,9 @@ THINKING_TOGGLE_TEMPLATE = (
     f"{REMOTE_PROJECT_DIR}/configs/halo/templates/gemma4-text-thinking-toggle.jinja"
 )
 
+DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
 DEFAULT_MERGED_CKPT = f"{VOLUME_MOUNT}/checkpoints/sft-gemma4-e4b-merged"
+DEFAULT_OFFLINE_GRPO_MERGED_NAME = "offline-grpo-gemma4-e4b-merged"
 DEFAULT_STUDENT_ROLLOUTS = f"{VOLUME_MOUNT}/rollouts/rollouts_student.jsonl"
 DEFAULT_HUB_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
@@ -93,6 +95,12 @@ VLLM_CONTAINER_ENV: dict[str, str] = {
 }
 
 _CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
+_HUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def is_hub_repo_id(model_ref: str) -> bool:
+    """Return True when ``model_ref`` is a Hugging Face Hub ``<owner>/<name>`` identifier."""
+    return bool(_HUB_REPO_RE.fullmatch(model_ref.strip()))
 
 
 def _has_checkpoint_artifacts(path: Path, *, require_adapter: bool = False) -> bool:
@@ -248,9 +256,10 @@ def build_vllm_serve_command(
     model_dir: str,
     served_model_name: str,
     port: int = 8000,
-    max_model_len: int = 20480,
+    max_model_len: int = 32768,
     gpu_memory_utilization: float = 0.90,
     chat_template: str = THINKING_TOGGLE_TEMPLATE,
+    dtype: str = "bfloat16",
 ) -> list[str]:
     """Build the local ``vllm serve`` command for Student rollout collection."""
     return [
@@ -263,12 +272,15 @@ def build_vllm_serve_command(
         "127.0.0.1",
         "--port",
         str(port),
+        "--dtype",
+        dtype,
         "--chat-template",
         chat_template,
         "--max-model-len",
         str(max_model_len),
         "--gpu-memory-utilization",
         f"{gpu_memory_utilization:.2f}",
+        "--enable-prefix-caching",
     ]
 
 
@@ -280,8 +292,11 @@ def build_student_rollout_command(
     model_name: str = "gemma-4-e4b-sft-merged",
     n_samples: int = 6,
     temperature: float = 1.0,
-    max_tokens: int = 6144,
-    concurrency: int = 16,
+    top_p: float = 0.95,
+    top_k: int = 64,
+    max_tokens: int = 8192,
+    concurrency: int = 64,
+    run_timeout: float = 2.0,
     limit: int | None = None,
     resume: bool = True,
     python_executable: str = sys.executable,
@@ -303,12 +318,18 @@ def build_student_rollout_command(
         str(n_samples),
         "--student-temperature",
         str(temperature),
+        "--student-top-p",
+        str(top_p),
+        "--student-top-k",
+        str(top_k),
         "--student-max-tokens",
         str(max_tokens),
         "--student-output",
         output_path,
         "--concurrency",
         str(concurrency),
+        "--run-timeout",
+        str(run_timeout),
     ]
     if resume:
         cmd.append("--resume")
@@ -319,7 +340,7 @@ def build_student_rollout_command(
 
 def build_offline_grpo_command(
     *,
-    model_dir: str = DEFAULT_MERGED_CKPT,
+    model_dir: str = DEFAULT_BASE_MODEL,
     output_dir: str = f"{VOLUME_MOUNT}/checkpoints/offline-grpo-gemma4-e4b-lora",
     config_path: str = OFFLINE_GRPO_LORA_CONFIG,
     report_to: str = "none",
@@ -395,7 +416,7 @@ def _write_dataset_override_yaml(base_config_path: Path, dataset_spec: str) -> P
     if not isinstance(cfg, dict):
         raise ValueError(f"Invalid YAML mapping in {base_config_path}")
     cfg["dataset"] = dataset_spec
-    fd, tmp_name = tempfile.mkstemp(prefix="halo_offline_grpo_", suffix=".yaml", dir=f"{VOLUME_MOUNT}/tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix="halo_offline_grpo_", suffix=".yaml", dir="/tmp")
     os.close(fd)
     tmp_path = Path(tmp_name)
     tmp_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
@@ -525,25 +546,30 @@ if modal is not None:
         timeout=6 * 3600,
     )
     def collect_student_rollouts(
-        model_dir: str = DEFAULT_MERGED_CKPT,
-        served_model_name: str = "gemma-4-e4b-sft-merged",
+        model_dir: str = DEFAULT_BASE_MODEL,
+        served_model_name: str = "gemma-4-e4b-base",
         n_samples: int = 6,
-        concurrency: int = 16,
+        concurrency: int = 64,
         tasks_jsonl: str = "",
         hub_tasks_repo: str = DEFAULT_HUB_TRAIN_REPO,
         hub_tasks_config: str = "env_grpo",
         output_jsonl: str = DEFAULT_STUDENT_ROLLOUTS,
         temperature: float = 1.0,
-        max_tokens: int = 6144,
+        top_p: float = 0.95,
+        top_k: int = 64,
+        max_model_len: int = 32768,
+        max_tokens: int = 8192,
+        run_timeout: float = 2.0,
         limit: int | None = None,
         resume: bool = True,
     ) -> int:
-        """Serve ``sft-gemma4-e4b-merged`` with vLLM on 1xH100 and collect verified Student K=6 rollouts."""
+        """Serve ``model_dir`` (Hub ID or Volume path) with vLLM on 1xH100 and collect Student K=6 rollouts."""
         ensure_volume_dirs()
         volume.reload()
-        if not Path(model_dir).is_dir():
+        if not is_hub_repo_id(model_dir) and not Path(model_dir).is_dir():
             raise FileNotFoundError(
-                f"Merged SFT checkpoint not found on Volume: {model_dir}. Run train_sft_e4b first."
+                f"Model checkpoint not found on Volume: {model_dir} "
+                "(expected a local directory or a Hugging Face Hub '<owner>/<name>' ID)."
             )
 
         if tasks_jsonl and Path(tasks_jsonl).is_file():
@@ -558,6 +584,7 @@ if modal is not None:
         vllm_cmd = build_vllm_serve_command(
             model_dir=model_dir,
             served_model_name=served_model_name,
+            max_model_len=max_model_len,
         )
         print("Starting vLLM server:", " ".join(vllm_cmd), flush=True)  # noqa: T201
         vllm_proc = subprocess.Popen(vllm_cmd)
@@ -569,8 +596,11 @@ if modal is not None:
                 model_name=served_model_name,
                 n_samples=n_samples,
                 temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
                 max_tokens=max_tokens,
                 concurrency=concurrency,
+                run_timeout=run_timeout,
                 limit=limit,
                 resume=resume,
             )
@@ -597,20 +627,23 @@ if modal is not None:
         timeout=6 * 3600,
     )
     def train_offline_grpo_e4b(
-        model_dir: str = DEFAULT_MERGED_CKPT,
+        model_dir: str = DEFAULT_BASE_MODEL,
         output_name: str = "offline-grpo-gemma4-e4b-lora",
+        merge_lora: bool = True,
+        merged_name: str = DEFAULT_OFFLINE_GRPO_MERGED_NAME,
         dataset_override: str = "",
         hub_model_id: str = "",
         overwrite_output_dir: bool = False,
         extra_overrides: list[str] | None = None,
     ) -> int:
-        """Run Stage-2 Gemma-4 E4B Offline GRPO on 1xH100."""
+        """Run Stage-2 Gemma-4 E4B Offline GRPO on 1xH100 with optional streaming LoRA merge."""
         ensure_volume_dirs()
         volume.reload()
         os.chdir(REMOTE_WORKSPACE)
-        if not Path(model_dir).is_dir():
+        if not is_hub_repo_id(model_dir) and not Path(model_dir).is_dir():
             raise FileNotFoundError(
-                f"Stage-1 checkpoint not found on Volume: {model_dir}. Run train_sft_e4b first."
+                f"Model checkpoint not found on Volume: {model_dir} "
+                "(expected a local directory or a Hugging Face Hub '<owner>/<name>' ID)."
             )
 
         config_path = OFFLINE_GRPO_LORA_CONFIG
@@ -631,15 +664,33 @@ if modal is not None:
         print("Running train_offline_grpo_e4b:", " ".join(cmd), flush=True)  # noqa: T201
         try:
             proc = subprocess.run(cmd, check=False)
-            if proc.returncode == 0 and hub_model_id.strip():
-                latest_ckpt = resolve_latest_checkpoint_dir(Path(out_dir))
+            if proc.returncode != 0:
+                return proc.returncode
+
+            if merge_lora:
+                adapter_ckpt = resolve_latest_checkpoint_dir(Path(out_dir), require_adapter=True)
+                merged_dir = f"{VOLUME_MOUNT}/checkpoints/{merged_name}"
+                merge_cmd = build_merge_lora_command(
+                    adapter_dir=str(adapter_ckpt),
+                    output_dir=merged_dir,
+                    streaming=True,
+                )
+                print("Merging Stage-2 Offline GRPO LoRA adapters:", " ".join(merge_cmd), flush=True)  # noqa: T201
+                merge_proc = subprocess.run(merge_cmd, check=False)
+                if merge_proc.returncode != 0:
+                    return merge_proc.returncode
+                final_artifact_dir = Path(merged_dir)
+            else:
+                final_artifact_dir = resolve_latest_checkpoint_dir(Path(out_dir), require_adapter=True)
+
+            if hub_model_id.strip():
                 volume.commit()
                 push_checkpoint_to_private_hub(
-                    local_dir=latest_ckpt,
+                    local_dir=final_artifact_dir,
                     hub_model_id=hub_model_id,
                     commit_message="Upload Halo Stage-2 Offline GRPO checkpoint",
                 )
-            return proc.returncode
+            return 0
         finally:
             if tmp_cfg is not None and tmp_cfg.exists():
                 tmp_cfg.unlink()
@@ -652,9 +703,9 @@ if modal is not None:
         max_steps: int = 3,
         merge_lora: bool = True,
         hub_model_id: str = "",
-        model_dir: str = DEFAULT_MERGED_CKPT,
+        model_dir: str = DEFAULT_BASE_MODEL,
         n_samples: int = 6,
-        concurrency: int = 16,
+        concurrency: int = 64,
         limit: int = 0,
         dataset_override: str = "",
     ) -> None:
@@ -677,6 +728,7 @@ if modal is not None:
         elif job == "train_offline_grpo_e4b":
             rc = train_offline_grpo_e4b.remote(
                 model_dir=model_dir,
+                merge_lora=merge_lora,
                 dataset_override=dataset_override,
                 hub_model_id=hub_model_id,
             )

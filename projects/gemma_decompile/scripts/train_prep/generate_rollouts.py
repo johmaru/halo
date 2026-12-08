@@ -79,6 +79,7 @@ def _score_rollout_output(
     raw_response: str,
     prompt_tokens: int | None,
     completion_tokens: int | None,
+    finish_reason: str | None = None,
     elapsed_s: float,
     api_error: str,
     verifier: CVerifier,
@@ -90,9 +91,19 @@ def _score_rollout_output(
         validate_c11_prompt_compliance(res.extracted_code) if res.extracted_code else []
     )
     thought_leaked = has_thought_markers(clean_fenced_c)
+    norm_finish_reason = (
+        finish_reason.strip()
+        if isinstance(finish_reason, str) and finish_reason.strip()
+        else None
+    )
+    is_truncated = norm_finish_reason is not None and norm_finish_reason.lower() == "length"
+    # Truncated generations (finish_reason == "length") must never receive positive reward
+    # even if an earlier closed ```c ... ``` fence was extracted before hitting max_tokens.
+    reward = 0.0 if is_truncated else float(res.reward)
     is_perfect = (
         not api_error
-        and res.reward == 1.0
+        and not is_truncated
+        and reward == 1.0
         and res.compiled
         and res.warning_count == 0
         and not res.ghidra_artifacts
@@ -108,8 +119,10 @@ def _score_rollout_output(
         "role": role,
         "model": model_name,
         "sample_index": sample_index,
-        "reward": float(res.reward),
+        "reward": reward,
         "perfect_clean": bool(is_perfect),
+        "finish_reason": norm_finish_reason,
+        "truncated": bool(is_truncated),
         "status": res.status,
         "compiled": bool(res.compiled),
         "warning_count": int(res.warning_count),
@@ -167,12 +180,14 @@ def _sample_single_rollout(
     raw_response = ""
     prompt_toks: int | None = None
     comp_toks: int | None = None
+    finish_reason: str | None = None
     api_error = ""
     try:
         out = call_chat_completion(messages, chat_config)
         raw_response = out.raw_response_text
         prompt_toks = out.prompt_tokens
         comp_toks = out.completion_tokens
+        finish_reason = out.finish_reason
     except Exception as exc:
         api_error = str(exc)
     elapsed_s = time.perf_counter() - t0
@@ -184,6 +199,7 @@ def _sample_single_rollout(
         raw_response=raw_response,
         prompt_tokens=prompt_toks,
         completion_tokens=comp_toks,
+        finish_reason=finish_reason,
         elapsed_s=elapsed_s,
         api_error=api_error,
         verifier=verifier,

@@ -299,7 +299,15 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
         ),
         run_hf_job.build_hf_job_command(mode="eval_holdout"),
         run_hf_job.build_hf_job_command(mode="collect_student_rollouts"),
+        run_hf_job.build_hf_job_command(mode="smoke_offline_grpo"),
+        run_hf_job.build_hf_job_command(
+            mode="train_offline_grpo_e4b",
+            report_to="wandb",
+            push_to_hub=True,
+            hub_model_id="johmaru/gemma4-e4b-decompile-grpo-merged",
+        ),
     ]
+    assert len(commands) == len(run_hf_job.VALID_MODES) == 6
     forbidden_substrings = (
         "$GITHUB_TOKEN",
         "${GITHUB_TOKEN}",
@@ -483,6 +491,22 @@ def test_non_dry_run_executes_subprocess_and_propagates_exit_code(
         ({"mode": "eval_holdout", "temperature": -0.1}, "temperature must be >= 0.0"),
         ({"mode": "collect_student_rollouts", "n_samples": 0}, "n_samples must be >= 1"),
         ({"mode": "collect_student_rollouts", "model": "bad;cmd"}, "Invalid model"),
+        ({"mode": "collect_student_rollouts", "top_p": 0.0}, "top_p must be in"),
+        ({"mode": "collect_student_rollouts", "top_p": 1.2}, "top_p must be in"),
+        ({"mode": "collect_student_rollouts", "top_k": -1}, "top_k must be >= 0"),
+        ({"mode": "collect_student_rollouts", "run_timeout": 0.0}, "run_timeout must be > 0.0"),
+        (
+            {"mode": "smoke_offline_grpo", "push_to_hub": True, "hub_model_id": "johmaru/m"},
+            "smoke_offline_grpo does not support",
+        ),
+        ({"mode": "smoke_offline_grpo", "max_steps": 0}, "max_steps must be >= 1"),
+        ({"mode": "smoke_offline_grpo", "model_name_or_path": "bad;model"}, "Invalid model_name_or_path"),
+        ({"mode": "train_offline_grpo_e4b", "push_to_hub": True}, "--push-to-hub requires --hub-model-id"),
+        ({"mode": "train_offline_grpo_e4b", "hub_model_id": "johmaru/m"}, "--hub-model-id requires --push-to-hub"),
+        (
+            {"mode": "train_offline_grpo_e4b", "push_to_hub": True, "hub_model_id": "badrepo"},
+            "Invalid hub_model_id",
+        ),
     ],
 )
 def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str) -> None:
@@ -501,6 +525,11 @@ def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str
         ["eval_holdout", "--run-id", "../bad"],
         ["eval_holdout", "--max-model-len", "4096", "--max-tokens", "8192"],
         ["collect_student_rollouts", "--n-samples", "0"],
+        ["collect_student_rollouts", "--top-p", "1.5"],
+        ["collect_student_rollouts", "--run-timeout", "0"],
+        ["smoke_offline_grpo", "--max-steps", "0"],
+        ["train_offline_grpo_e4b", "--push-to-hub"],
+        ["train_offline_grpo_e4b", "--hub-model-id", "johmaru/private-grpo"],
     ],
 )
 def test_cli_rejects_invalid_arguments_cleanly(argv: list[str]) -> None:
@@ -610,19 +639,332 @@ def test_collect_student_rollouts_command_construction() -> None:
     assert 'load_dataset("johmaru/gemma-decompile-halo", "env_grpo")' in script
     assert "/tmp/decompile_tasks_env_grpo.jsonl" in script
     assert "vllm serve johmaru/gemma4-e4b-decompile-sft-merged" in script
-    assert "--max-model-len 24576" in script
+    assert "--max-model-len 32768" in script
+    assert "--dtype bfloat16" in script
     assert "--enable-prefix-caching" in script
     assert "tail -n 120 /tmp/vllm_student.log" in script
     assert "python3 -m scripts.train_prep.generate_rollouts" in script
     assert "--mode student" in script
     assert "--student-n-samples 6" in script
     assert "--student-temperature 1.0" in script
+    assert "--student-top-p 0.95" in script
+    assert "--student-top-k 64" in script
     assert "--student-max-tokens 8192" in script
     assert "--student-base-url http://127.0.0.1:8000/v1" in script
     assert "--student-model gemma-4-e4b-sft-merged" in script
     assert "--student-output /outputs/rollouts/sft-e4b-student/rollouts_student.jsonl" in script
-    assert "--concurrency 32" in script
+    assert "--concurrency 64" in script
+    assert "--run-timeout 2.0" in script
     assert "--resume" in script
+    assert "=== ROLLOUT_SUMMARY_START ===" in script
+    assert "=== ROLLOUT_SUMMARY_END ===" in script
+    assert "/outputs/rollouts/sft-e4b-student" in script
+
+    cmd_base = run_hf_job.build_hf_job_command(
+        mode="collect_student_rollouts",
+        model="google/gemma-4-E4B-it",
+        served_model_name="gemma-4-e4b-base",
+        run_id="base-e4b-student",
+        top_p=0.9,
+        top_k=40,
+        run_timeout=3.0,
+    )
+    script_base = cmd_base[-1]
+    assert "vllm serve google/gemma-4-E4B-it" in script_base
+    assert "--student-model gemma-4-e4b-base" in script_base
+    assert "--student-top-p 0.9" in script_base
+    assert "--student-top-k 40" in script_base
+    assert "--run-timeout 3.0" in script_base
+    assert "/outputs/rollouts/base-e4b-student/rollouts_student.jsonl" in script_base
+
+
+def test_rollout_summary_snippet_executes_and_computes_metrics_and_group_variance(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rollout_dir = tmp_path / "base-e4b-student"
+    rollout_dir.mkdir(parents=True)
+    rollouts_path = rollout_dir / "rollouts_student.jsonl"
+    fake_records = [
+        # Task 1 (O1): perfect_and_mixed (1 perfect + 1 partial fail)
+        {
+            "func_id": "f1",
+            "opt_level": "O1",
+            "sample_index": 0,
+            "reward": 1.0,
+            "perfect_clean": True,
+            "status": "ok",
+            "compiled": True,
+            "passed_cases": 5,
+            "total_cases": 5,
+            "finish_reason": "stop",
+            "api_error": "",
+        },
+        {
+            "func_id": "f1",
+            "opt_level": "O1",
+            "sample_index": 1,
+            "reward": 0.4,
+            "perfect_clean": False,
+            "status": "test_failed",
+            "compiled": True,
+            "passed_cases": 1,
+            "total_cases": 5,
+            "finish_reason": "stop",
+            "api_error": "",
+        },
+        # Task 2 (O2): partial_only_mixed (0.7 vs 0.0 format_error)
+        {
+            "func_id": "f2",
+            "opt_level": "O2",
+            "sample_index": 0,
+            "reward": 0.7,
+            "perfect_clean": False,
+            "status": "test_failed",
+            "compiled": True,
+            "passed_cases": 2,
+            "total_cases": 4,
+            "finish_reason": "stop",
+            "api_error": "",
+        },
+        {
+            "func_id": "f2",
+            "opt_level": "O2",
+            "sample_index": 1,
+            "reward": 0.0,
+            "perfect_clean": False,
+            "status": "format_error",
+            "compiled": False,
+            "passed_cases": 0,
+            "total_cases": 4,
+            "finish_reason": "stop",
+            "api_error": "",
+        },
+        # Task 3 (O2): all_pass (both pass with 1.0)
+        {
+            "func_id": "f3",
+            "opt_level": "O2",
+            "sample_index": 0,
+            "reward": 1.0,
+            "perfect_clean": True,
+            "status": "ok",
+            "compiled": True,
+            "passed_cases": 3,
+            "total_cases": 3,
+            "finish_reason": "stop",
+            "api_error": "",
+        },
+        {
+            "func_id": "f3",
+            "opt_level": "O2",
+            "sample_index": 1,
+            "reward": 1.0,
+            "perfect_clean": True,
+            "status": "ok",
+            "compiled": True,
+            "passed_cases": 3,
+            "total_cases": 3,
+            "finish_reason": "stop",
+            "api_error": "",
+        },
+        # Task 4 (O3): all_fail_zero_var (1 truncated length + 1 compile_error, both reward 0.0)
+        {
+            "func_id": "f4",
+            "opt_level": "O3",
+            "sample_index": 0,
+            "reward": 0.0,
+            "perfect_clean": False,
+            "status": "ok",
+            "compiled": True,
+            "passed_cases": 2,
+            "total_cases": 2,
+            "finish_reason": "length",
+            "api_error": "",
+        },
+        {
+            "func_id": "f4",
+            "opt_level": "O3",
+            "sample_index": 1,
+            "reward": 0.0,
+            "perfect_clean": False,
+            "status": "compile_error",
+            "compiled": False,
+            "passed_cases": 0,
+            "total_cases": 2,
+            "finish_reason": "stop",
+            "api_error": "",
+        },
+    ]
+    rollouts_path.write_text(
+        "\n".join(json.dumps(r) for r in fake_records) + "\n",
+        encoding="utf-8",
+    )
+
+    summary_cmd = run_hf_job.build_rollout_summary_command(
+        rollout_dir=str(rollout_dir),
+        rollouts_path=str(rollouts_path),
+    )
+    assert summary_cmd[:2] == ["python3", "-c"]
+    compile(summary_cmd[2], "<rollout-summary>", "exec")
+    exec(summary_cmd[2], {})
+
+    out = capsys.readouterr().out
+    assert "=== ROLLOUT_SUMMARY_START ===" in out
+    assert "=== ROLLOUT_SUMMARY_END ===" in out
+    payload = out.split("=== ROLLOUT_SUMMARY_START ===", 1)[1].split(
+        "=== ROLLOUT_SUMMARY_END ===", 1
+    )[0]
+    parsed = json.loads(payload)
+    assert (rollout_dir / "summary.json").is_file()
+    assert json.loads((rollout_dir / "summary.json").read_text(encoding="utf-8")) == parsed
+
+    ov = parsed["overall"]
+    assert ov["total_rollouts"] == 8
+    assert ov["total_tasks"] == 4
+    assert ov["compile_rate"] == pytest.approx(6 / 8)
+    assert ov["pass_at_1"] == pytest.approx(3 / 8)  # truncated f4 sample must NOT count as pass
+    assert ov["pass_at_k"] == pytest.approx(2 / 4)  # f1 and f3 passed >=1
+    assert ov["mean_reward"] == pytest.approx((1.0 + 0.4 + 0.7 + 0.0 + 1.0 + 1.0 + 0.0 + 0.0) / 8)
+    assert ov["truncation_rate"] == pytest.approx(1 / 8)
+    assert ov["format_error_rate"] == pytest.approx(1 / 8)
+
+    assert sorted(parsed["by_opt_level"]) == ["O1", "O2", "O3"]
+    assert parsed["by_opt_level"]["O1"]["pass_at_1"] == pytest.approx(0.5)
+    assert parsed["by_opt_level"]["O1"]["pass_at_k"] == pytest.approx(1.0)
+    assert parsed["by_opt_level"]["O2"]["pass_at_1"] == pytest.approx(0.5)
+    assert parsed["by_opt_level"]["O2"]["pass_at_k"] == pytest.approx(0.5)
+    assert parsed["by_opt_level"]["O3"]["pass_at_1"] == pytest.approx(0.0)
+    assert parsed["by_opt_level"]["O3"]["truncation_rate"] == pytest.approx(0.5)
+
+    assert parsed["status_counts"] == {
+        "compile_error": 1,
+        "format_error": 1,
+        "ok": 4,
+        "test_failed": 2,
+    }
+    assert parsed["finish_reason_counts"] == {"length": 1, "stop": 7}
+
+    gv = parsed["group_variance"]
+    assert gv == {
+        "total_tasks": 4,
+        "nonzero_variance_tasks": 2,
+        "nonzero_variance_rate": 0.5,
+        "perfect_and_mixed_tasks": 1,
+        "partial_only_mixed_tasks": 1,
+        "all_pass_tasks": 1,
+        "all_fail_zero_var_tasks": 1,
+    }
+
+
+def test_smoke_offline_grpo_command_construction_defaults_and_flavors() -> None:
+    cmd = run_hf_job.build_hf_job_command(mode="smoke_offline_grpo")
+
+    assert cmd[:4] == ["hf", "jobs", "run", "--detach"]
+    assert cmd[cmd.index("--flavor") + 1] == "h200"
+    assert cmd[cmd.index("--timeout") + 1] == "30m"
+    assert cmd[cmd.index("--name") + 1] == "halo-e4b-smoke-offline-grpo-h200"
+    assert cmd[cmd.index("-v") + 1] == "hf://buckets/johmaru/halo-runs:/outputs"
+    assert run_hf_job.HALO_HOPPER_IMAGE in cmd
+
+    secrets = _extract_secret_names(cmd)
+    assert secrets == ["HF_TOKEN", "GITHUB_TOKEN"]
+
+    env_map = _extract_env_map(cmd)
+    assert env_map["HF_HOME"] == "/outputs/hf"
+    assert env_map["HF_DATASETS_CACHE"] == "/tmp/hf_datasets"
+    assert env_map["TMPDIR"] == "/tmp"
+    assert env_map["HALO_DATASET_NUM_PROC"] == "1"
+    assert env_map["PYTHONPATH"].startswith(f"{run_hf_job.REMOTE_HALO_COMPAT_DIR}:")
+
+    script = cmd[-1]
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "offline_grpo")' in script
+    assert (
+        "halo launch grpo/offline projects/gemma_decompile/configs/halo/offline_grpo_gemma4_e4b_lora.yaml --"
+        in script
+    )
+    assert "--model_name_or_path=google/gemma-4-E4B-it" in script
+    assert "--dataset=johmaru/gemma-decompile-halo:offline_grpo" in script
+    assert "--output_dir=/outputs/checkpoints/smoke-offline-grpo-gemma4-e4b" in script
+    assert "--report_to=none" in script
+    assert "--max_steps=3" in script
+    assert "--save_steps=3" in script
+    assert "--eval_steps=3" in script
+    assert "--overwrite_output_dir=true" in script
+    assert "LATEST_CKPT=$(" in script
+    assert 'Path("/outputs/checkpoints/smoke-offline-grpo-gemma4-e4b")' in script
+    assert "Smoke Offline GRPO checkpoint verified at ${LATEST_CKPT}" in script
+    assert "merge_sft_lora.py" not in script
+    assert "upload_folder" not in script
+
+    bw_cmd = run_hf_job.build_hf_job_command(
+        mode="smoke_offline_grpo",
+        flavor="rtx-pro-6000x2",
+        max_steps=4,
+    )
+    assert run_hf_job.HALO_BLACKWELL_IMAGE in bw_cmd
+    bw_script = bw_cmd[-1]
+    assert "--nproc 2" in bw_script
+    assert "--attn_implementation=sdpa" in bw_script
+    assert "--max_steps=4" in bw_script
+
+
+def test_train_offline_grpo_e4b_with_merge_and_optional_private_hub_push() -> None:
+    cmd_default = run_hf_job.build_hf_job_command(mode="train_offline_grpo_e4b")
+    assert cmd_default[cmd_default.index("--timeout") + 1] == "4h"
+    assert cmd_default[cmd_default.index("--name") + 1] == "halo-e4b-offline-grpo-h200"
+    assert run_hf_job.HALO_HOPPER_IMAGE in cmd_default
+
+    env_map = _extract_env_map(cmd_default)
+    assert env_map["PYTHONPATH"].startswith(f"{run_hf_job.REMOTE_HALO_COMPAT_DIR}:")
+    assert env_map["TMPDIR"] == "/tmp"
+    assert env_map["HF_DATASETS_CACHE"] == "/tmp/hf_datasets"
+    assert env_map["HALO_DATASET_NUM_PROC"] == "1"
+
+    script = cmd_default[-1]
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "offline_grpo")' in script
+    assert (
+        "halo launch grpo/offline projects/gemma_decompile/configs/halo/offline_grpo_gemma4_e4b_lora.yaml --"
+        in script
+    )
+    assert "--model_name_or_path=google/gemma-4-E4B-it" in script
+    assert "--output_dir=/outputs/checkpoints/offline-grpo-gemma4-e4b-lora" in script
+    assert "--max_steps=" not in script
+    assert "LATEST_CKPT=$(" in script
+    assert "/workspace/projects/gemma_decompile/scripts/train/merge_sft_lora.py" in script
+    assert '--adapter-dir "${LATEST_CKPT}"' in script
+    assert "--output-dir /outputs/checkpoints/offline-grpo-gemma4-e4b-merged" in script
+    assert "--streaming" in script
+    assert "upload_folder" not in script
+
+    cmd_push = run_hf_job.build_hf_job_command(
+        mode="train_offline_grpo_e4b",
+        overwrite_output_dir=True,
+        merge_lora=True,
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-grpo-merged",
+    )
+    script_push = cmd_push[-1]
+    assert "--overwrite_output_dir=true" in script_push
+    assert (
+        'create_repo(repo_id="johmaru/gemma4-e4b-decompile-grpo-merged", repo_type="model", private=True, exist_ok=True)'
+        in script_push
+    )
+    assert (
+        'ignore_patterns=[".tmp*", "*/.tmp*", "*.tmp", ".fuse_hidden*", "*/.fuse_hidden*"]'
+        in script_push
+    )
+    assert script_push.rstrip().endswith("/outputs/checkpoints/offline-grpo-gemma4-e4b-merged")
+
+    cmd_no_merge = run_hf_job.build_hf_job_command(
+        mode="train_offline_grpo_e4b",
+        merge_lora=False,
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-grpo-lora",
+    )
+    script_no_merge = cmd_no_merge[-1]
+    assert "merge_sft_lora.py" not in script_no_merge
+    assert "private=True" in script_no_merge
+    assert script_no_merge.rstrip().endswith('"${LATEST_CKPT}"')
 
 
 def test_eval_summary_and_materialize_snippets_execute_cleanly(
@@ -727,25 +1069,57 @@ def test_vllm_subcommands_cli_dry_run_never_leaks_secrets(
     monkeypatch.setenv("HF_TOKEN", sentinel_hf)
     monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
 
-    for argv in (
-        ["eval_holdout", "--no-include-base", "--run-id", "dry-eval", "--dry-run"],
-        ["collect_student_rollouts", "--n-samples", "6", "--run-id", "dry-rollouts", "--dry-run"],
+    for argv, expected_image in (
+        (
+            ["eval_holdout", "--no-include-base", "--run-id", "dry-eval", "--dry-run"],
+            run_hf_job.HALO_VLLM_IMAGE,
+        ),
+        (
+            ["collect_student_rollouts", "--n-samples", "6", "--run-id", "dry-rollouts", "--dry-run"],
+            run_hf_job.HALO_VLLM_IMAGE,
+        ),
+        (
+            ["smoke_offline_grpo", "--max-steps", "3", "--dry-run"],
+            run_hf_job.HALO_HOPPER_IMAGE,
+        ),
+        (
+            [
+                "train_offline_grpo_e4b",
+                "--merge-lora",
+                "--overwrite-output-dir",
+                "--push-to-hub",
+                "--hub-model-id",
+                "johmaru/gemma4-e4b-decompile-grpo-merged",
+                "--dry-run",
+            ],
+            run_hf_job.HALO_HOPPER_IMAGE,
+        ),
     ):
         rc = run_hf_job.main(argv)
         assert rc == 0
         captured = capsys.readouterr()
         assert captured.out.startswith("[DRY-RUN] hf jobs run ")
-        assert run_hf_job.HALO_VLLM_IMAGE in captured.out
+        assert expected_image in captured.out
         assert sentinel_hf not in captured.out
         assert sentinel_gh not in captured.out
         assert sentinel_hf not in captured.err
         assert sentinel_gh not in captured.err
 
 
-def test_referenced_sft_configs_exist_and_align_with_hub_dataset() -> None:
+def test_referenced_sft_and_offline_grpo_configs_exist_and_align_with_hub_dataset() -> None:
     for variant, rel_path in run_hf_job.SFT_CONFIGS.items():
         cfg_path = PROJECT_ROOT.parent.parent / rel_path
         assert cfg_path.is_file(), f"Missing SFT config for {variant}: {cfg_path}"
         parsed = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
         assert parsed["dataset"] == f"{run_hf_job.DEFAULT_HUB_TRAIN_REPO}:{run_hf_job.DEFAULT_HUB_TRAIN_CONFIG}"
         assert parsed["report_to"] == "none"
+
+    grpo_cfg_path = PROJECT_ROOT.parent.parent / run_hf_job.OFFLINE_GRPO_CONFIG
+    assert grpo_cfg_path.is_file(), f"Missing Offline GRPO config: {grpo_cfg_path}"
+    grpo_parsed = yaml.safe_load(grpo_cfg_path.read_text(encoding="utf-8"))
+    assert (
+        grpo_parsed["dataset"]
+        == f"{run_hf_job.DEFAULT_HUB_TRAIN_REPO}:{run_hf_job.DEFAULT_OFFLINE_GRPO_DATASET_CONFIG}"
+    )
+    assert grpo_parsed["model_name_or_path"] == run_hf_job.DEFAULT_BASE_MODEL
+    assert grpo_parsed["report_to"] == "none"

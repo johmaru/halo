@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Launch Gemma-4 E4B SFT jobs on Hugging Face Jobs using prebuilt Halo 1.3.0 images.
+"""Launch Gemma-4 E4B SFT, vLLM Eval/Rollout, and Offline GRPO jobs on Hugging Face Jobs.
 
 Follows ``human-docs/huggingface-jobs.md`` using ``hf jobs run``, Amazon ECR Public Halo 1.3.0
 images, a private Hugging Face Storage Bucket mounted at ``/outputs``, and environment-backed
@@ -77,7 +77,12 @@ DEFAULT_REPO_URL = "https://github.com/johmaru/halo-private.git"
 DEFAULT_BRANCH = "work"
 DEFAULT_HUB_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 DEFAULT_HUB_TRAIN_CONFIG = "sft"
+DEFAULT_OFFLINE_GRPO_DATASET_CONFIG = "offline_grpo"
 DEFAULT_MERGED_NAME = "sft-gemma4-e4b-merged"
+DEFAULT_OFFLINE_GRPO_OUTPUT_NAME = "offline-grpo-gemma4-e4b-lora"
+DEFAULT_OFFLINE_GRPO_SMOKE_OUTPUT_NAME = "smoke-offline-grpo-gemma4-e4b"
+DEFAULT_OFFLINE_GRPO_MERGED_NAME = "offline-grpo-gemma4-e4b-merged"
+DEFAULT_OFFLINE_GRPO_HUB_MODEL_ID = "johmaru/gemma4-e4b-decompile-grpo-merged"
 DEFAULT_SFT_MODEL = "johmaru/gemma4-e4b-decompile-sft-merged"
 DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
 DEFAULT_EVAL_DATASET_REPO = "johmaru/gemma-decompile-eval"
@@ -87,8 +92,13 @@ DEFAULT_ROLLOUT_TASKS_CONFIG = "env_grpo"
 DEFAULT_VLLM_SERVED_SFT_NAME = "gemma-4-e4b-sft-merged"
 DEFAULT_VLLM_SERVED_BASE_NAME = "gemma-4-e4b-base"
 DEFAULT_VLLM_MAX_MODEL_LEN = 24576
+DEFAULT_ROLLOUT_MAX_MODEL_LEN = 32768
 DEFAULT_VLLM_MAX_TOKENS = 8192
 DEFAULT_VLLM_CONCURRENCY = 32
+DEFAULT_ROLLOUT_CONCURRENCY = 64
+DEFAULT_ROLLOUT_TOP_P = 0.95
+DEFAULT_ROLLOUT_TOP_K = 64
+DEFAULT_ROLLOUT_RUN_TIMEOUT = 2.0
 DEFAULT_VLLM_GPU_MEM_UTIL = 0.90
 DEFAULT_VLLM_PORT = 8000
 THINKING_TOGGLE_TEMPLATE = (
@@ -104,11 +114,14 @@ HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
 )
 
 VLLM_MODES: frozenset[str] = frozenset({"eval_holdout", "collect_student_rollouts"})
+OFFLINE_GRPO_MODES: frozenset[str] = frozenset({"smoke_offline_grpo", "train_offline_grpo_e4b"})
 VALID_MODES: tuple[str, ...] = (
     "smoke_sft",
     "train_sft_e4b",
     "eval_holdout",
     "collect_student_rollouts",
+    "smoke_offline_grpo",
+    "train_offline_grpo_e4b",
 )
 VALID_VARIANTS: tuple[str, ...] = ("lora", "full")
 VALID_MERGE_DTYPES: tuple[str, ...] = ("bfloat16", "float16", "float32")
@@ -118,12 +131,15 @@ SFT_CONFIGS: dict[str, str] = {
     "lora": f"{LOCAL_PROJECT_DIR}/configs/halo/sft_gemma4_e4b_lora.yaml",
     "full": f"{LOCAL_PROJECT_DIR}/configs/halo/sft_gemma4_e4b_full.yaml",
 }
+OFFLINE_GRPO_CONFIG = f"{LOCAL_PROJECT_DIR}/configs/halo/offline_grpo_gemma4_e4b_lora.yaml"
 
 DEFAULT_TIMEOUTS: dict[str, str] = {
     "smoke_sft": "30m",
     "train_sft_e4b": "4h",
     "eval_holdout": "1h",
     "collect_student_rollouts": "2h",
+    "smoke_offline_grpo": "30m",
+    "train_offline_grpo_e4b": "4h",
 }
 
 DEFAULT_CONTAINER_ENV: dict[str, str] = {
@@ -376,6 +392,58 @@ def build_sft_launch_command(
     cmd.extend(
         [
             "--",
+            f"--output_dir={output_dir}",
+            f"--report_to={clean_report_to}",
+        ]
+    )
+    if force_sdpa:
+        cmd.append("--attn_implementation=sdpa")
+    if max_steps is not None:
+        cmd.extend(
+            [
+                f"--max_steps={max_steps}",
+                f"--save_steps={max_steps}",
+                f"--eval_steps={max_steps}",
+            ]
+        )
+    if overwrite_output_dir:
+        cmd.append("--overwrite_output_dir=true")
+    cmd.extend(overrides)
+    return cmd
+
+
+def build_offline_grpo_launch_command(
+    *,
+    output_dir: str,
+    model_name_or_path: str = DEFAULT_BASE_MODEL,
+    hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
+    hub_dataset_config: str = DEFAULT_OFFLINE_GRPO_DATASET_CONFIG,
+    nproc: int = 1,
+    max_steps: int | None = None,
+    report_to: str = "none",
+    overwrite_output_dir: bool = False,
+    force_sdpa: bool = False,
+    extra_overrides: Sequence[str] = (),
+) -> list[str]:
+    """Build the in-container ``halo launch grpo/offline`` command for Gemma-4 E4B."""
+    validate_model_source(model_name_or_path, label="model_name_or_path")
+    validate_hub_repo_id(hub_dataset, label="hub_dataset")
+    validate_safe_name(hub_dataset_config, label="hub_dataset_config")
+    clean_report_to = validate_report_to(report_to)
+    overrides = validate_extra_overrides(extra_overrides)
+    if nproc < 1:
+        raise ValueError(f"nproc must be >= 1, got {nproc}")
+    if max_steps is not None and max_steps < 1:
+        raise ValueError(f"max_steps must be >= 1, got {max_steps}")
+
+    cmd = ["halo", "launch", "grpo/offline", OFFLINE_GRPO_CONFIG]
+    if nproc > 1:
+        cmd.extend(["--nproc", str(nproc)])
+    cmd.extend(
+        [
+            "--",
+            f"--model_name_or_path={model_name_or_path}",
+            f"--dataset={hub_dataset}:{hub_dataset_config}",
             f"--output_dir={output_dir}",
             f"--report_to={clean_report_to}",
         ]
@@ -789,8 +857,11 @@ def build_student_rollouts_command(
     base_url: str = f"http://127.0.0.1:{DEFAULT_VLLM_PORT}/v1",
     n_samples: int = 6,
     temperature: float = 1.0,
+    top_p: float = DEFAULT_ROLLOUT_TOP_P,
+    top_k: int = DEFAULT_ROLLOUT_TOP_K,
     max_tokens: int = DEFAULT_VLLM_MAX_TOKENS,
-    concurrency: int = DEFAULT_VLLM_CONCURRENCY,
+    concurrency: int = DEFAULT_ROLLOUT_CONCURRENCY,
+    run_timeout: float = DEFAULT_ROLLOUT_RUN_TIMEOUT,
     limit: int | None = None,
     resume: bool = True,
     python_bin: str = "python3",
@@ -800,10 +871,16 @@ def build_student_rollouts_command(
         raise ValueError(f"n_samples must be >= 1, got {n_samples}")
     if temperature < 0.0:
         raise ValueError(f"temperature must be >= 0.0, got {temperature}")
+    if not (0.0 < top_p <= 1.0):
+        raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p}")
+    if top_k < 0:
+        raise ValueError(f"top_k must be >= 0, got {top_k}")
     if max_tokens < 1:
         raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
     if concurrency < 1:
         raise ValueError(f"concurrency must be >= 1, got {concurrency}")
+    if run_timeout <= 0.0:
+        raise ValueError(f"run_timeout must be > 0.0, got {run_timeout}")
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be >= 1, got {limit}")
 
@@ -823,18 +900,161 @@ def build_student_rollouts_command(
         str(n_samples),
         "--student-temperature",
         str(temperature),
+        "--student-top-p",
+        str(top_p),
+        "--student-top-k",
+        str(top_k),
         "--student-max-tokens",
         str(max_tokens),
         "--student-output",
         output_path,
         "--concurrency",
         str(concurrency),
+        "--run-timeout",
+        str(run_timeout),
     ]
     if resume:
         cmd.append("--resume")
     if limit is not None:
         cmd.extend(["--limit", str(limit)])
     return cmd
+
+
+def build_rollout_summary_command(
+    *,
+    rollout_dir: str,
+    rollouts_path: str,
+    python_bin: str = "python3",
+) -> list[str]:
+    """Build an in-container command writing ``summary.json`` and printing rollout + variance stats."""
+    rollout_dir_json = json.dumps(rollout_dir)
+    rollouts_path_json = json.dumps(rollouts_path)
+    code = "\n".join(
+        [
+            "import json",
+            "from collections import Counter, defaultdict",
+            "from pathlib import Path",
+            f"rollout_dir = Path({rollout_dir_json})",
+            f"rollouts_path = Path({rollouts_path_json})",
+            "records = []",
+            "if rollouts_path.is_file():",
+            '    for line in rollouts_path.read_text(encoding="utf-8").splitlines():',
+            "        s = line.strip()",
+            "        if s:",
+            "            records.append(json.loads(s))",
+            "def _norm_fr(rec):",
+            '    raw = rec.get("finish_reason")',
+            "    if isinstance(raw, str) and raw.strip():",
+            "        return raw.strip()",
+            "    return None",
+            "def _is_pass(rec):",
+            '    if rec.get("api_error"):',
+            "        return False",
+            '    if _norm_fr(rec) == "length":',
+            "        return False",
+            '    tot = int(rec.get("total_cases") or 0)',
+            '    passed = int(rec.get("passed_cases") or 0)',
+            '    return rec.get("status") == "ok" and tot > 0 and passed == tot',
+            "def _summarize_slice(rows):",
+            "    n = len(rows)",
+            "    groups = defaultdict(list)",
+            "    for r in rows:",
+            '        groups[(str(r.get("func_id", "")), str(r.get("opt_level", "")))].append(r)',
+            "    t = len(groups)",
+            "    if n == 0:",
+            "        return {",
+            '            "total_rollouts": 0,',
+            '            "total_tasks": 0,',
+            '            "compile_rate": 0.0,',
+            '            "pass_at_1": 0.0,',
+            '            "pass_at_k": 0.0,',
+            '            "perfect_clean_rate": 0.0,',
+            '            "mean_reward": 0.0,',
+            '            "truncation_rate": 0.0,',
+            '            "format_error_rate": 0.0,',
+            '            "api_errors": 0,',
+            "        }",
+            '    compiled = sum(1 for r in rows if bool(r.get("compiled")))',
+            "    passed = sum(1 for r in rows if _is_pass(r))",
+            "    pass_tasks = sum(1 for grp in groups.values() if any(_is_pass(r) for r in grp))",
+            '    perfect = sum(1 for r in rows if bool(r.get("perfect_clean")))',
+            '    mean_rew = sum(float(r.get("reward") or 0.0) for r in rows) / n',
+            '    trunc = sum(1 for r in rows if _norm_fr(r) == "length")',
+            '    fmt_err = sum(1 for r in rows if r.get("status") == "format_error")',
+            '    api_err = sum(1 for r in rows if bool(r.get("api_error")))',
+            "    return {",
+            '        "total_rollouts": n,',
+            '        "total_tasks": t,',
+            '        "compile_rate": round(compiled / n, 6),',
+            '        "pass_at_1": round(passed / n, 6),',
+            '        "pass_at_k": round(pass_tasks / t, 6) if t else 0.0,',
+            '        "perfect_clean_rate": round(perfect / n, 6),',
+            '        "mean_reward": round(mean_rew, 6),',
+            '        "truncation_rate": round(trunc / n, 6),',
+            '        "format_error_rate": round(fmt_err / n, 6),',
+            '        "api_errors": api_err,',
+            "    }",
+            "def _group_variance(rows):",
+            "    groups = defaultdict(list)",
+            "    for r in rows:",
+            '        groups[(str(r.get("func_id", "")), str(r.get("opt_level", "")))].append(r)',
+            "    total_tasks = len(groups)",
+            "    nonzero = 0",
+            "    perfect_mixed = 0",
+            "    partial_mixed = 0",
+            "    all_pass = 0",
+            "    all_fail_zero = 0",
+            "    for grp in groups.values():",
+            '        rews = [float(r.get("reward") or 0.0) for r in grp]',
+            "        lo = min(rews)",
+            "        hi = max(rews)",
+            "        spread = hi - lo",
+            "        if len(rews) >= 2 and spread > 1e-6:",
+            "            nonzero += 1",
+            "            if hi >= 1.0 - 1e-6:",
+            "                perfect_mixed += 1",
+            "            else:",
+            "                partial_mixed += 1",
+            "        elif all(_is_pass(r) for r in grp) or lo >= 1.0 - 1e-6:",
+            "            all_pass += 1",
+            "        else:",
+            "            all_fail_zero += 1",
+            "    return {",
+            '        "total_tasks": total_tasks,',
+            '        "nonzero_variance_tasks": nonzero,',
+            '        "nonzero_variance_rate": round(nonzero / total_tasks, 6) if total_tasks else 0.0,',
+            '        "perfect_and_mixed_tasks": perfect_mixed,',
+            '        "partial_only_mixed_tasks": partial_mixed,',
+            '        "all_pass_tasks": all_pass,',
+            '        "all_fail_zero_var_tasks": all_fail_zero,',
+            "    }",
+            "by_opt_rows = defaultdict(list)",
+            "status_counts = Counter()",
+            "finish_reason_counts = Counter()",
+            "for r in records:",
+            '    opt = str(r.get("opt_level") or "unknown")',
+            "    by_opt_rows[opt].append(r)",
+            '    status_counts[str(r.get("status") or "unknown")] += 1',
+            "    fr = _norm_fr(r)",
+            '    finish_reason_counts[fr if fr is not None else "unknown"] += 1',
+            "summary = {",
+            '    "rollout_dir": str(rollout_dir),',
+            '    "rollouts_path": str(rollouts_path),',
+            '    "overall": _summarize_slice(records),',
+            '    "by_opt_level": {opt: _summarize_slice(by_opt_rows[opt]) for opt in sorted(by_opt_rows)},',
+            '    "status_counts": dict(sorted(status_counts.items())),',
+            '    "finish_reason_counts": dict(sorted(finish_reason_counts.items())),',
+            '    "group_variance": _group_variance(records),',
+            "}",
+            "rollout_dir.mkdir(parents=True, exist_ok=True)",
+            "rendered = json.dumps(summary, indent=2, sort_keys=True)",
+            '(rollout_dir / "summary.json").write_text(rendered + "\\n", encoding="utf-8")',
+            'print("=== ROLLOUT_SUMMARY_START ===", flush=True)',
+            "print(rendered, flush=True)",
+            'print("=== ROLLOUT_SUMMARY_END ===", flush=True)',
+        ]
+    )
+    return [python_bin, "-c", code]
 
 
 def _build_vllm_container_script(
@@ -856,6 +1076,9 @@ def _build_vllm_container_script(
     max_model_len: int,
     max_tokens: int,
     temperature: float | None,
+    top_p: float,
+    top_k: int,
+    run_timeout: float,
     concurrency: int,
     gpu_memory_utilization: float,
     limit: int | None,
@@ -960,10 +1183,17 @@ def _build_vllm_container_script(
         model_name=served_model_name,
         n_samples=n_samples,
         temperature=resolved_temp,
+        top_p=top_p,
+        top_k=top_k,
         max_tokens=max_tokens,
         concurrency=concurrency,
+        run_timeout=run_timeout,
         limit=limit,
         resume=True,
+    )
+    summary_cmd = build_rollout_summary_command(
+        rollout_dir=rollout_dir,
+        rollouts_path=output_path,
     )
     lines = [
         f"mkdir -p {BUCKET_MOUNT}/hf {shlex.quote(rollout_dir)} /tmp/hf_datasets",
@@ -980,6 +1210,7 @@ def _build_vllm_container_script(
         ),
         shlex.join(rollout_cmd),
         "stop_vllm",
+        shlex.join(summary_cmd),
     ]
     return "\n".join(lines)
 
@@ -994,7 +1225,7 @@ def build_container_script(
     output_name: str | None = None,
     max_steps: int = 3,
     merge_lora: bool = True,
-    merged_name: str = DEFAULT_MERGED_NAME,
+    merged_name: str | None = None,
     merge_dtype: str = "bfloat16",
     report_to: str = "none",
     overwrite_output_dir: bool = False,
@@ -1002,6 +1233,7 @@ def build_container_script(
     hub_model_id: str | None = None,
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
     hub_dataset_config: str | None = None,
+    model_name_or_path: str = DEFAULT_BASE_MODEL,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
     base_model: str = DEFAULT_BASE_MODEL,
@@ -1011,10 +1243,13 @@ def build_container_script(
     served_model_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
     run_id: str | None = None,
     n_samples: int = 6,
-    max_model_len: int = DEFAULT_VLLM_MAX_MODEL_LEN,
+    max_model_len: int | None = None,
     max_tokens: int = DEFAULT_VLLM_MAX_TOKENS,
     temperature: float | None = None,
-    concurrency: int = DEFAULT_VLLM_CONCURRENCY,
+    top_p: float = DEFAULT_ROLLOUT_TOP_P,
+    top_k: int = DEFAULT_ROLLOUT_TOP_K,
+    run_timeout: float = DEFAULT_ROLLOUT_RUN_TIMEOUT,
+    concurrency: int | None = None,
     gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEM_UTIL,
     limit: int | None = None,
 ) -> str:
@@ -1024,6 +1259,24 @@ def build_container_script(
     if mode in VLLM_MODES:
         if push_to_hub or hub_model_id:
             raise ValueError(f"{mode} does not support pushing checkpoints to Hugging Face Hub")
+        resolved_max_model_len = (
+            max_model_len
+            if max_model_len is not None
+            else (
+                DEFAULT_VLLM_MAX_MODEL_LEN
+                if mode == "eval_holdout"
+                else DEFAULT_ROLLOUT_MAX_MODEL_LEN
+            )
+        )
+        resolved_concurrency = (
+            concurrency
+            if concurrency is not None
+            else (
+                DEFAULT_VLLM_CONCURRENCY
+                if mode == "eval_holdout"
+                else DEFAULT_ROLLOUT_CONCURRENCY
+            )
+        )
         return _build_vllm_container_script(
             mode=mode,
             nproc=nproc,
@@ -1039,16 +1292,116 @@ def build_container_script(
             hub_dataset=hub_dataset,
             hub_dataset_config=hub_dataset_config,
             n_samples=n_samples,
-            max_model_len=max_model_len,
+            max_model_len=resolved_max_model_len,
             max_tokens=max_tokens,
             temperature=temperature,
-            concurrency=concurrency,
+            top_p=top_p,
+            top_k=top_k,
+            run_timeout=run_timeout,
+            concurrency=resolved_concurrency,
             gpu_memory_utilization=gpu_memory_utilization,
             limit=limit,
         )
 
-    validate_variant(variant)
     clean_report_to = validate_report_to(report_to)
+    force_sdpa = flavor.startswith("rtx-pro-6000")
+
+    if mode in OFFLINE_GRPO_MODES:
+        resolved_hub_config = hub_dataset_config or DEFAULT_OFFLINE_GRPO_DATASET_CONFIG
+        if mode == "smoke_offline_grpo" and (push_to_hub or hub_model_id):
+            raise ValueError(
+                "smoke_offline_grpo does not support pushing checkpoints to Hugging Face Hub"
+            )
+        if push_to_hub and not hub_model_id:
+            raise ValueError("--push-to-hub requires --hub-model-id '<owner>/<name>'")
+        if hub_model_id and not push_to_hub:
+            raise ValueError("--hub-model-id requires --push-to-hub to confirm private Hub upload")
+        if hub_model_id:
+            validate_hub_repo_id(hub_model_id, label="hub_model_id")
+
+        resolved_out_name = output_name or (
+            DEFAULT_OFFLINE_GRPO_SMOKE_OUTPUT_NAME
+            if mode == "smoke_offline_grpo"
+            else DEFAULT_OFFLINE_GRPO_OUTPUT_NAME
+        )
+        resolved_merged_name = merged_name or DEFAULT_OFFLINE_GRPO_MERGED_NAME
+        validate_safe_name(resolved_out_name, label="output_name")
+        validate_safe_name(resolved_merged_name, label="merged_name")
+
+        out_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_out_name}"
+        lines: list[str] = [
+            f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
+            *build_git_sync_commands(repo_url=repo_url, branch=branch),
+            shlex.join(
+                build_hub_dataset_check_command(
+                    hub_dataset=hub_dataset,
+                    hub_dataset_config=resolved_hub_config,
+                )
+            ),
+        ]
+
+        if mode == "smoke_offline_grpo":
+            if max_steps < 1:
+                raise ValueError(f"max_steps must be >= 1, got {max_steps}")
+            grpo_cmd = build_offline_grpo_launch_command(
+                output_dir=out_dir,
+                model_name_or_path=model_name_or_path,
+                hub_dataset=hub_dataset,
+                hub_dataset_config=resolved_hub_config,
+                nproc=nproc,
+                max_steps=max_steps,
+                report_to=clean_report_to,
+                overwrite_output_dir=True,
+                force_sdpa=force_sdpa,
+                extra_overrides=extra_overrides,
+            )
+            lines.append(shlex.join(grpo_cmd))
+            lines.append(build_resolve_latest_checkpoint_line(out_dir))
+            lines.append('echo "Smoke Offline GRPO checkpoint verified at ${LATEST_CKPT}"')
+            return "\n".join(lines)
+
+        grpo_cmd = build_offline_grpo_launch_command(
+            output_dir=out_dir,
+            model_name_or_path=model_name_or_path,
+            hub_dataset=hub_dataset,
+            hub_dataset_config=resolved_hub_config,
+            nproc=nproc,
+            max_steps=None,
+            report_to=clean_report_to,
+            overwrite_output_dir=overwrite_output_dir,
+            force_sdpa=force_sdpa,
+            extra_overrides=extra_overrides,
+        )
+        lines.append(shlex.join(grpo_cmd))
+        lines.append(build_resolve_latest_checkpoint_line(out_dir))
+        lines.append('echo "Resolved latest Offline GRPO checkpoint: ${LATEST_CKPT}"')
+
+        upload_dir_shell_expr = '"${LATEST_CKPT}"'
+        if merge_lora:
+            merged_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_merged_name}"
+            merge_cmd = build_merge_lora_command(
+                adapter_dir="__LATEST_CKPT__",
+                output_dir=merged_dir,
+                dtype=merge_dtype,
+                streaming=True,
+            )
+            merge_line = shlex.join(merge_cmd).replace("__LATEST_CKPT__", '"${LATEST_CKPT}"')
+            lines.append(merge_line)
+            upload_dir_shell_expr = shlex.quote(merged_dir)
+
+        if push_to_hub and hub_model_id:
+            commit_msg = "Upload Gemma-4 E4B Offline GRPO checkpoint from HF Jobs"
+            push_cmd = build_private_hub_push_command(
+                folder_path="__UPLOAD_DIR__",
+                hub_model_id=hub_model_id,
+                commit_message=commit_msg,
+            )
+            push_line = shlex.join(push_cmd).replace("__UPLOAD_DIR__", upload_dir_shell_expr)
+            lines.append(push_line)
+
+        return "\n".join(lines)
+
+    validate_variant(variant)
     resolved_hub_config = hub_dataset_config or DEFAULT_HUB_TRAIN_CONFIG
     if mode == "smoke_sft" and (push_to_hub or hub_model_id):
         raise ValueError("smoke_sft does not support pushing checkpoints to Hugging Face Hub")
@@ -1062,13 +1415,13 @@ def build_container_script(
     resolved_out_name = output_name or (
         "smoke-sft-gemma4-e4b" if mode == "smoke_sft" else f"sft-gemma4-e4b-{variant}"
     )
+    resolved_merged_name = merged_name or DEFAULT_MERGED_NAME
     validate_safe_name(resolved_out_name, label="output_name")
-    validate_safe_name(merged_name, label="merged_name")
+    validate_safe_name(resolved_merged_name, label="merged_name")
 
     out_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_out_name}"
-    force_sdpa = flavor.startswith("rtx-pro-6000")
 
-    lines: list[str] = [
+    lines = [
         f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
         *build_git_sync_commands(repo_url=repo_url, branch=branch),
     ]
@@ -1115,7 +1468,7 @@ def build_container_script(
 
     upload_dir_shell_expr = '"${LATEST_CKPT}"'
     if variant == "lora" and merge_lora:
-        merged_dir = f"{BUCKET_MOUNT}/checkpoints/{merged_name}"
+        merged_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_merged_name}"
         merge_cmd = build_merge_lora_command(
             adapter_dir="__LATEST_CKPT__",
             output_dir=merged_dir,
@@ -1152,7 +1505,7 @@ def build_hf_job_command(
     output_name: str | None = None,
     max_steps: int = 3,
     merge_lora: bool = True,
-    merged_name: str = DEFAULT_MERGED_NAME,
+    merged_name: str | None = None,
     merge_dtype: str = "bfloat16",
     report_to: str = "none",
     overwrite_output_dir: bool = False,
@@ -1160,6 +1513,7 @@ def build_hf_job_command(
     hub_model_id: str | None = None,
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
     hub_dataset_config: str | None = None,
+    model_name_or_path: str = DEFAULT_BASE_MODEL,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
     base_model: str = DEFAULT_BASE_MODEL,
@@ -1169,10 +1523,13 @@ def build_hf_job_command(
     served_model_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
     run_id: str | None = None,
     n_samples: int = 6,
-    max_model_len: int = DEFAULT_VLLM_MAX_MODEL_LEN,
+    max_model_len: int | None = None,
     max_tokens: int = DEFAULT_VLLM_MAX_TOKENS,
     temperature: float | None = None,
-    concurrency: int = DEFAULT_VLLM_CONCURRENCY,
+    top_p: float = DEFAULT_ROLLOUT_TOP_P,
+    top_k: int = DEFAULT_ROLLOUT_TOP_K,
+    run_timeout: float = DEFAULT_ROLLOUT_RUN_TIMEOUT,
+    concurrency: int | None = None,
     gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEM_UTIL,
     limit: int | None = None,
     detach: bool = True,
@@ -1193,6 +1550,15 @@ def build_hf_job_command(
             f"halo-e4b-eval-{flavor}"
             if mode == "eval_holdout"
             else f"halo-e4b-rollouts-{flavor}"
+        )
+    elif mode in OFFLINE_GRPO_MODES:
+        image = train_image
+        container_env = DEFAULT_CONTAINER_ENV
+        clean_report_to = validate_report_to(report_to)
+        default_name = (
+            f"halo-e4b-smoke-offline-grpo-{flavor}"
+            if mode == "smoke_offline_grpo"
+            else f"halo-e4b-offline-grpo-{flavor}"
         )
     else:
         validate_variant(variant)
@@ -1225,6 +1591,7 @@ def build_hf_job_command(
         hub_model_id=hub_model_id,
         hub_dataset=hub_dataset,
         hub_dataset_config=hub_dataset_config,
+        model_name_or_path=model_name_or_path,
         extra_overrides=extra_overrides,
         sft_model=sft_model,
         base_model=base_model,
@@ -1237,6 +1604,9 @@ def build_hf_job_command(
         max_model_len=max_model_len,
         max_tokens=max_tokens,
         temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
+        run_timeout=run_timeout,
         concurrency=concurrency,
         gpu_memory_utilization=gpu_memory_utilization,
         limit=limit,
@@ -1340,7 +1710,8 @@ def _add_common_job_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "HF Jobs timeout duration "
-            "(defaults: 30m smoke_sft, 4h train_sft_e4b, 1h eval_holdout, 2h collect_student_rollouts)."
+            "(defaults: 30m smoke_sft/smoke_offline_grpo, 4h train_sft_e4b/train_offline_grpo_e4b, "
+            "1h eval_holdout, 2h collect_student_rollouts)."
         ),
     )
     parser.add_argument(
@@ -1392,18 +1763,56 @@ def _add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_offline_grpo_shared_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register CLI arguments shared across ``smoke_offline_grpo`` and ``train_offline_grpo_e4b``."""
+    _add_common_job_arguments(parser)
+    parser.add_argument(
+        "--model-name-or-path",
+        default=DEFAULT_BASE_MODEL,
+        help=f"Base/policy model Hub ID or container path (default: {DEFAULT_BASE_MODEL}).",
+    )
+    parser.add_argument(
+        "--hub-dataset",
+        default=DEFAULT_HUB_TRAIN_REPO,
+        help=f"Hub dataset repo holding Offline GRPO groups (default: {DEFAULT_HUB_TRAIN_REPO}).",
+    )
+    parser.add_argument(
+        "--hub-dataset-config",
+        default=DEFAULT_OFFLINE_GRPO_DATASET_CONFIG,
+        help=f"Hub dataset config holding Offline GRPO groups (default: {DEFAULT_OFFLINE_GRPO_DATASET_CONFIG}).",
+    )
+    parser.add_argument(
+        "--output-name",
+        default=None,
+        help=f"Checkpoint directory name under {BUCKET_MOUNT}/checkpoints/.",
+    )
+    parser.add_argument(
+        "--report-to",
+        default="none",
+        help="Halo logging backend (default: none; adds '--secrets WANDB_API_KEY' if wandb enabled).",
+    )
+    parser.add_argument(
+        "--extra-override",
+        action="append",
+        default=[],
+        help="Extra Halo '--key=value' override (repeatable, e.g. --extra-override=--kl_beta=0.04).",
+    )
+
+
 def _add_vllm_arguments(
     parser: argparse.ArgumentParser,
     *,
     default_temperature: float,
+    default_max_model_len: int = DEFAULT_VLLM_MAX_MODEL_LEN,
+    default_concurrency: int = DEFAULT_VLLM_CONCURRENCY,
 ) -> None:
     """Register vLLM serving and client arguments shared by ``eval_holdout`` and ``collect_student_rollouts``."""
     _add_common_job_arguments(parser)
     parser.add_argument(
         "--max-model-len",
         type=int,
-        default=DEFAULT_VLLM_MAX_MODEL_LEN,
-        help=f"vLLM --max-model-len context length (default: {DEFAULT_VLLM_MAX_MODEL_LEN}).",
+        default=default_max_model_len,
+        help=f"vLLM --max-model-len context length (default: {default_max_model_len}).",
     )
     parser.add_argument(
         "--max-tokens",
@@ -1420,8 +1829,8 @@ def _add_vllm_arguments(
     parser.add_argument(
         "--concurrency",
         type=int,
-        default=DEFAULT_VLLM_CONCURRENCY,
-        help=f"Concurrent OpenAI API requests against local vLLM (default: {DEFAULT_VLLM_CONCURRENCY}).",
+        default=default_concurrency,
+        help=f"Concurrent OpenAI API requests against local vLLM (default: {default_concurrency}).",
     )
     parser.add_argument(
         "--gpu-memory-utilization",
@@ -1551,7 +1960,12 @@ def build_parser() -> argparse.ArgumentParser:
             "and collect K=6 verified Student rollouts into the Storage Bucket."
         ),
     )
-    _add_vllm_arguments(rollout_parser, default_temperature=1.0)
+    _add_vllm_arguments(
+        rollout_parser,
+        default_temperature=1.0,
+        default_max_model_len=DEFAULT_ROLLOUT_MAX_MODEL_LEN,
+        default_concurrency=DEFAULT_ROLLOUT_CONCURRENCY,
+    )
     rollout_parser.add_argument(
         "--model",
         default=DEFAULT_SFT_MODEL,
@@ -1583,6 +1997,83 @@ def build_parser() -> argparse.ArgumentParser:
         default=6,
         help="Student completions sampled per task (default: 6).",
     )
+    rollout_parser.add_argument(
+        "--top-p",
+        type=float,
+        default=DEFAULT_ROLLOUT_TOP_P,
+        help=f"Top-p nucleus sampling cutoff forwarded to generate_rollouts.py (default: {DEFAULT_ROLLOUT_TOP_P}).",
+    )
+    rollout_parser.add_argument(
+        "--top-k",
+        type=int,
+        default=DEFAULT_ROLLOUT_TOP_K,
+        help=f"Top-k sampling cutoff forwarded to generate_rollouts.py (default: {DEFAULT_ROLLOUT_TOP_K}).",
+    )
+    rollout_parser.add_argument(
+        "--run-timeout",
+        type=float,
+        default=DEFAULT_ROLLOUT_RUN_TIMEOUT,
+        help=f"CVerifier test binary run timeout seconds (default: {DEFAULT_ROLLOUT_RUN_TIMEOUT}).",
+    )
+
+    smoke_grpo_parser = subparsers.add_parser(
+        "smoke_offline_grpo",
+        help="Run a quick 3-step E4B Offline GRPO smoke test verifying Hub dataset read and bucket checkpoint save.",
+    )
+    _add_offline_grpo_shared_arguments(smoke_grpo_parser)
+    smoke_grpo_parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=3,
+        help="Number of smoke Offline GRPO training steps (default: 3).",
+    )
+
+    train_grpo_parser = subparsers.add_parser(
+        "train_offline_grpo_e4b",
+        help=(
+            "Run Stage-2 Base-anchored Gemma-4 E4B Offline GRPO (LoRA) with optional streaming merge "
+            "and private Hub push."
+        ),
+    )
+    _add_offline_grpo_shared_arguments(train_grpo_parser)
+    train_grpo_parser.add_argument(
+        "--merge-lora",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Merge Stage-2 Offline GRPO LoRA adapters via merge_sft_lora.py --streaming (default: enabled).",
+    )
+    train_grpo_parser.add_argument(
+        "--merged-name",
+        default=DEFAULT_OFFLINE_GRPO_MERGED_NAME,
+        help=(
+            f"Merged checkpoint directory name under {BUCKET_MOUNT}/checkpoints/ "
+            f"(default: {DEFAULT_OFFLINE_GRPO_MERGED_NAME})."
+        ),
+    )
+    train_grpo_parser.add_argument(
+        "--merge-dtype",
+        choices=VALID_MERGE_DTYPES,
+        default="bfloat16",
+        help="Merged checkpoint tensor dtype (default: bfloat16).",
+    )
+    train_grpo_parser.add_argument(
+        "--overwrite-output-dir",
+        action="store_true",
+        help="Pass --overwrite_output_dir=true to Halo Offline GRPO.",
+    )
+    train_grpo_parser.add_argument(
+        "--push-to-hub",
+        action="store_true",
+        help="Upload the final (or merged) checkpoint to a PRIVATE Hugging Face Hub model repository.",
+    )
+    train_grpo_parser.add_argument(
+        "--hub-model-id",
+        default=None,
+        help=(
+            "Target private Hub model repo '<owner>/<name>' "
+            f"(required with --push-to-hub, e.g. {DEFAULT_OFFLINE_GRPO_HUB_MODEL_ID})."
+        ),
+    )
     return parser
 
 
@@ -1604,7 +2095,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_name=getattr(args, "output_name", None),
             max_steps=getattr(args, "max_steps", 3),
             merge_lora=getattr(args, "merge_lora", True),
-            merged_name=getattr(args, "merged_name", DEFAULT_MERGED_NAME),
+            merged_name=getattr(args, "merged_name", None),
             merge_dtype=getattr(args, "merge_dtype", "bfloat16"),
             report_to=getattr(args, "report_to", "none"),
             overwrite_output_dir=getattr(args, "overwrite_output_dir", False),
@@ -1612,6 +2103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hub_model_id=getattr(args, "hub_model_id", None),
             hub_dataset=getattr(args, "hub_dataset", DEFAULT_HUB_TRAIN_REPO),
             hub_dataset_config=getattr(args, "hub_dataset_config", None),
+            model_name_or_path=getattr(args, "model_name_or_path", DEFAULT_BASE_MODEL),
             extra_overrides=getattr(args, "extra_override", ()),
             sft_model=getattr(args, "sft_model", DEFAULT_SFT_MODEL),
             base_model=getattr(args, "base_model", DEFAULT_BASE_MODEL),
@@ -1621,10 +2113,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             served_model_name=getattr(args, "served_model_name", DEFAULT_VLLM_SERVED_SFT_NAME),
             run_id=getattr(args, "run_id", None),
             n_samples=getattr(args, "n_samples", 6),
-            max_model_len=getattr(args, "max_model_len", DEFAULT_VLLM_MAX_MODEL_LEN),
+            max_model_len=getattr(args, "max_model_len", None),
             max_tokens=getattr(args, "max_tokens", DEFAULT_VLLM_MAX_TOKENS),
             temperature=getattr(args, "temperature", None),
-            concurrency=getattr(args, "concurrency", DEFAULT_VLLM_CONCURRENCY),
+            top_p=getattr(args, "top_p", DEFAULT_ROLLOUT_TOP_P),
+            top_k=getattr(args, "top_k", DEFAULT_ROLLOUT_TOP_K),
+            run_timeout=getattr(args, "run_timeout", DEFAULT_ROLLOUT_RUN_TIMEOUT),
+            concurrency=getattr(args, "concurrency", None),
             gpu_memory_utilization=getattr(args, "gpu_memory_utilization", DEFAULT_VLLM_GPU_MEM_UTIL),
             limit=getattr(args, "limit", None),
             detach=not args.no_detach,
