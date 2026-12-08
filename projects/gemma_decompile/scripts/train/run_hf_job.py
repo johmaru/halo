@@ -412,12 +412,34 @@ def build_sft_launch_command(
     return cmd
 
 
+def build_yaml_dataset_override_command(
+    *,
+    base_config_path: str,
+    dest_config_path: str,
+    dataset_spec: str,
+) -> list[str]:
+    """Build an in-container command writing a temporary YAML with an overridden ``dataset`` key.
+
+    Halo's CLI parser refuses ``--dataset=...`` because ``dataset`` has union type
+    ``str | list[str]``, so custom dataset overrides must be written into a YAML file under ``/tmp``.
+    """
+    base_json = json.dumps(base_config_path)
+    dest_json = json.dumps(dest_config_path)
+    spec_json = json.dumps(dataset_spec)
+    code = (
+        "from pathlib import Path; import yaml; "
+        f"cfg = yaml.safe_load(Path({base_json}).read_text(encoding='utf-8')); "
+        f"cfg['dataset'] = {spec_json}; "
+        f"Path({dest_json}).write_text(yaml.safe_dump(cfg, sort_keys=False), encoding='utf-8')"
+    )
+    return ["python", "-c", code]
+
+
 def build_offline_grpo_launch_command(
     *,
     output_dir: str,
+    config_path: str = OFFLINE_GRPO_CONFIG,
     model_name_or_path: str = DEFAULT_BASE_MODEL,
-    hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
-    hub_dataset_config: str = DEFAULT_OFFLINE_GRPO_DATASET_CONFIG,
     nproc: int = 1,
     max_steps: int | None = None,
     report_to: str = "none",
@@ -427,8 +449,6 @@ def build_offline_grpo_launch_command(
 ) -> list[str]:
     """Build the in-container ``halo launch grpo/offline`` command for Gemma-4 E4B."""
     validate_model_source(model_name_or_path, label="model_name_or_path")
-    validate_hub_repo_id(hub_dataset, label="hub_dataset")
-    validate_safe_name(hub_dataset_config, label="hub_dataset_config")
     clean_report_to = validate_report_to(report_to)
     overrides = validate_extra_overrides(extra_overrides)
     if nproc < 1:
@@ -436,14 +456,13 @@ def build_offline_grpo_launch_command(
     if max_steps is not None and max_steps < 1:
         raise ValueError(f"max_steps must be >= 1, got {max_steps}")
 
-    cmd = ["halo", "launch", "grpo/offline", OFFLINE_GRPO_CONFIG]
+    cmd = ["halo", "launch", "grpo/offline", config_path]
     if nproc > 1:
         cmd.extend(["--nproc", str(nproc)])
     cmd.extend(
         [
             "--",
             f"--model_name_or_path={model_name_or_path}",
-            f"--dataset={hub_dataset}:{hub_dataset_config}",
             f"--output_dir={output_dir}",
             f"--report_to={clean_report_to}",
         ]
@@ -1329,6 +1348,7 @@ def build_container_script(
         validate_safe_name(resolved_merged_name, label="merged_name")
 
         out_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_out_name}"
+        config_path = OFFLINE_GRPO_CONFIG
         lines: list[str] = [
             f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
             *build_git_sync_commands(repo_url=repo_url, branch=branch),
@@ -1339,15 +1359,28 @@ def build_container_script(
                 )
             ),
         ]
+        if (
+            hub_dataset != DEFAULT_HUB_TRAIN_REPO
+            or resolved_hub_config != DEFAULT_OFFLINE_GRPO_DATASET_CONFIG
+        ):
+            config_path = "/tmp/halo_offline_grpo_dataset.yaml"
+            lines.append(
+                shlex.join(
+                    build_yaml_dataset_override_command(
+                        base_config_path=OFFLINE_GRPO_CONFIG,
+                        dest_config_path=config_path,
+                        dataset_spec=f"{hub_dataset}:{resolved_hub_config}",
+                    )
+                )
+            )
 
         if mode == "smoke_offline_grpo":
             if max_steps < 1:
                 raise ValueError(f"max_steps must be >= 1, got {max_steps}")
             grpo_cmd = build_offline_grpo_launch_command(
                 output_dir=out_dir,
+                config_path=config_path,
                 model_name_or_path=model_name_or_path,
-                hub_dataset=hub_dataset,
-                hub_dataset_config=resolved_hub_config,
                 nproc=nproc,
                 max_steps=max_steps,
                 report_to=clean_report_to,
@@ -1362,9 +1395,8 @@ def build_container_script(
 
         grpo_cmd = build_offline_grpo_launch_command(
             output_dir=out_dir,
+            config_path=config_path,
             model_name_or_path=model_name_or_path,
-            hub_dataset=hub_dataset,
-            hub_dataset_config=resolved_hub_config,
             nproc=nproc,
             max_steps=None,
             report_to=clean_report_to,

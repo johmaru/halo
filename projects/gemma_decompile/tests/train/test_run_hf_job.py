@@ -883,7 +883,7 @@ def test_smoke_offline_grpo_command_construction_defaults_and_flavors() -> None:
         in script
     )
     assert "--model_name_or_path=google/gemma-4-E4B-it" in script
-    assert "--dataset=johmaru/gemma-decompile-halo:offline_grpo" in script
+    assert "--dataset=" not in script
     assert "--output_dir=/outputs/checkpoints/smoke-offline-grpo-gemma4-e4b" in script
     assert "--report_to=none" in script
     assert "--max_steps=3" in script
