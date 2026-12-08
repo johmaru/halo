@@ -17,6 +17,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 DEFAULT_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 DEFAULT_EVAL_REPO = "johmaru/gemma-decompile-eval"
 VALID_TRAIN_CONFIGS: tuple[str, ...] = ("sft", "env_grpo", "offline_grpo")
@@ -46,6 +48,36 @@ def _extract_yaml_frontmatter(readme_text: str) -> str:
         if lines[idx].strip() == "---":
             return "".join(lines[: idx + 1])
     return ""
+
+
+def _extract_config_stats_from_frontmatter(readme_text: str) -> dict[str, dict[str, int]]:
+    """Parse existing Hub train/test split counts per config from YAML frontmatter."""
+    frontmatter = _extract_yaml_frontmatter(readme_text)
+    if not frontmatter:
+        return {}
+    inner = "\n".join(frontmatter.splitlines()[1:-1])
+    parsed = yaml.safe_load(inner)
+    if not isinstance(parsed, Mapping):
+        return {}
+    raw_infos = parsed.get("dataset_info")
+    infos = [raw_infos] if isinstance(raw_infos, Mapping) else raw_infos
+    if not isinstance(infos, list):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for entry in infos:
+        if not isinstance(entry, Mapping):
+            continue
+        cfg_name = entry.get("config_name")
+        splits = entry.get("splits")
+        if cfg_name not in VALID_TRAIN_CONFIGS or not isinstance(splits, list):
+            continue
+        counts: dict[str, int] = {}
+        for sp in splits:
+            if isinstance(sp, Mapping) and "name" in sp and "num_examples" in sp:
+                counts[str(sp["name"])] = int(sp["num_examples"])
+        if counts:
+            out[str(cfg_name)] = counts
+    return out
 
 
 def merge_frontmatter_and_body(existing_readme: str, markdown_body: str) -> str:
@@ -153,24 +185,28 @@ hard_ds = load_dataset("{repo_id}", "hard", split="test")
 """
 
 
+def _download_existing_readme(repo_id: str) -> str:
+    """Download current Hub README.md text if present, else return an empty string."""
+    from huggingface_hub import hf_hub_download  # noqa: PLC0415
+    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError  # noqa: PLC0415
+
+    try:
+        readme_path = hf_hub_download(repo_id=repo_id, filename="README.md", repo_type="dataset")
+        return Path(readme_path).read_text(encoding="utf-8")
+    except (EntryNotFoundError, HfHubHTTPError, FileNotFoundError):
+        return ""
+
+
 def _upload_readme_preserving_frontmatter(
     *,
     api: Any,
     repo_id: str,
     markdown_body: str,
     commit_message: str,
+    existing_readme: str | None = None,
 ) -> None:
     """Download current Hub README.md (if any), preserve YAML configs frontmatter, and upload."""
-    from huggingface_hub import hf_hub_download  # noqa: PLC0415
-    from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError  # noqa: PLC0415
-
-    existing = ""
-    try:
-        readme_path = hf_hub_download(repo_id=repo_id, filename="README.md", repo_type="dataset")
-        existing = Path(readme_path).read_text(encoding="utf-8")
-    except (EntryNotFoundError, HfHubHTTPError, FileNotFoundError):
-        existing = ""
-
+    existing = _download_existing_readme(repo_id) if existing_readme is None else existing_readme
     merged = merge_frontmatter_and_body(existing, markdown_body)
     api.upload_file(
         path_or_fileobj=merged.encode("utf-8"),
@@ -214,8 +250,8 @@ def upload_train_datasets(
         loaded[cfg_name] = ds
         stats[cfg_name] = {"train": len(ds["train"]), "test": len(ds["test"])}
 
-    card_body = render_train_dataset_card(repo_id=repo_id, config_stats=stats)
     if dry_run:
+        render_train_dataset_card(repo_id=repo_id, config_stats=stats)
         print(f"[DRY-RUN] train repo={repo_id} private={private} stats={stats}")  # noqa: T201
         return stats
 
@@ -229,11 +265,15 @@ def upload_train_datasets(
             private=private,
             commit_message=f"Upload {cfg_name} config ({stats[cfg_name]['train']} train / {stats[cfg_name]['test']} test)",
         )
+    existing_readme = _download_existing_readme(repo_id)
+    merged_stats = {**_extract_config_stats_from_frontmatter(existing_readme), **stats}
+    card_body = render_train_dataset_card(repo_id=repo_id, config_stats=merged_stats)
     _upload_readme_preserving_frontmatter(
         api=api,
         repo_id=repo_id,
         markdown_body=card_body,
         commit_message="Update White Circle Halo Competition dataset card",
+        existing_readme=existing_readme,
     )
     return stats
 

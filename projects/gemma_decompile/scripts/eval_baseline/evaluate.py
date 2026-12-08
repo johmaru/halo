@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import urlparse
 
 from prompts.decompile import build_decompile_messages
 from verifier.models import VerificationResult, VerificationTask, VerifierConfig
@@ -19,6 +20,36 @@ from verifier.verifier import CVerifier
 
 from .metrics import compute_eval_report, render_markdown_report
 from .openai_client import OpenAIChatConfig, call_chat_completion
+
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
+
+
+def is_loopback_url(base_url: str) -> bool:
+    """Return True when ``base_url`` points to a local/loopback host."""
+    parsed = urlparse(base_url.strip())
+    host = (parsed.hostname or "").lower()
+    return host in _LOOPBACK_HOSTS
+
+
+def resolve_eval_api_key(base_url: str, api_key_env: str | None) -> str:
+    """Resolve API key from ``api_key_env``, failing fast on non-loopback endpoints if unset."""
+    env_name = (api_key_env or "").strip()
+    if env_name:
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            return val
+        if not is_loopback_url(base_url):
+            raise ValueError(
+                f"Environment variable '{env_name}' is unset or empty, which is required for "
+                f"non-loopback endpoint {base_url!r}. Export '{env_name}' or pass "
+                "--api-key-env <VAR>."
+            )
+    if is_loopback_url(base_url):
+        return "EMPTY"
+    raise ValueError(
+        f"Non-loopback endpoint {base_url!r} requires --api-key-env pointing to a non-empty "
+        "environment variable."
+    )
 
 
 def load_jsonl_dataset(path: Path, *, limit: int | None = None) -> list[dict[str, Any]]:
@@ -39,24 +70,26 @@ def parse_hub_dataset_spec(
     source: str,
     *,
     config: str | None = None,
-    split: str = "test",
+    split: str | None = None,
 ) -> tuple[str, str | None, str]:
     """Parse ``org/repo[:config][@split]`` with explicit CLI overrides taking precedence."""
     spec = source.strip()
-    parsed_split = split
+    parsed_split: str | None = None
     if "@" in spec:
         spec, parsed_split = spec.rsplit("@", 1)
     parsed_config: str | None = None
     if ":" in spec:
         spec, parsed_config = spec.rsplit(":", 1)
-    return spec, (config or parsed_config or None), (parsed_split or "test")
+    resolved_config = (config or "").strip() or (parsed_config or "").strip() or None
+    resolved_split = (split or "").strip() or (parsed_split or "").strip() or "test"
+    return spec, resolved_config, resolved_split
 
 
 def load_eval_dataset(
     source: str | Path,
     *,
     config: str | None = None,
-    split: str = "test",
+    split: str | None = None,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Load evaluation rows from either a local JSONL file or a Hugging Face Hub dataset."""
@@ -71,9 +104,22 @@ def load_eval_dataset(
         config=config,
         split=split,
     )
-    from datasets import load_dataset  # noqa: PLC0415
+    try:
+        from datasets import load_dataset  # noqa: PLC0415
+    except ImportError as exc:
+        raise RuntimeError(
+            "Loading a Hugging Face Hub evaluation dataset requires the 'datasets' package "
+            "(install with 'pip install datasets')."
+        ) from exc
 
-    ds = load_dataset(repo_id, resolved_config, split=resolved_split)
+    try:
+        ds = load_dataset(repo_id, resolved_config, split=resolved_split)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to load Hugging Face Hub dataset {repo_id!r} "
+            f"(config={resolved_config!r}, split={resolved_split!r}): {exc}. "
+            "If this is a private repository, set HF_TOKEN or run 'hf auth login'."
+        ) from exc
     if limit is not None:
         ds = ds.select(range(min(limit, len(ds))))
     return [dict(row) for row in ds]
@@ -299,7 +345,7 @@ def evaluate_rows(
                     p_tok = out.prompt_tokens
                     c_tok = out.completion_tokens
                     api_error = ""
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     resp = ""
                     p_tok = None
                     c_tok = None
@@ -433,8 +479,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dataset-split",
         type=str,
-        default="test",
-        help="HF Hub dataset split to load when --dataset is a Hub repo (default: test).",
+        default=None,
+        help=(
+            "Optional HF Hub dataset split overriding '@split' when --dataset is a Hub repo "
+            "(defaults to 'test' when neither is given)."
+        ),
     )
     parser.add_argument(
         "--mode",
@@ -502,18 +551,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for baseline evaluation."""
     args = build_parser().parse_args(argv)
-    rows = load_eval_dataset(
-        args.dataset,
-        config=args.dataset_config,
-        split=args.dataset_split,
-        limit=None if args.opt_level else args.limit,
-    )
-    if args.opt_level:
-        allowed_opts = set(args.opt_level)
-        rows = [row for row in rows if str(row.get("opt_level", "")) in allowed_opts]
-        if args.limit is not None:
-            rows = rows[: args.limit]
-
     openai_cfg: OpenAIChatConfig | None = None
     if args.mode == "openai_api":
         if not args.base_url or not args.model:
@@ -530,7 +567,7 @@ def main(argv: list[str] | None = None) -> int:
             extra_body["top_k"] = args.top_k
         if args.seed is not None:
             extra_body["seed"] = args.seed
-        api_key = os.environ.get(args.api_key_env, "").strip() or "EMPTY"
+        api_key = resolve_eval_api_key(args.base_url, args.api_key_env)
         openai_cfg = OpenAIChatConfig(
             base_url=args.base_url,
             model=args.model,
@@ -540,6 +577,18 @@ def main(argv: list[str] | None = None) -> int:
             timeout_s=args.timeout,
             extra_body=extra_body or None,
         )
+
+    rows = load_eval_dataset(
+        args.dataset,
+        config=args.dataset_config,
+        split=args.dataset_split,
+        limit=None if args.opt_level else args.limit,
+    )
+    if args.opt_level:
+        allowed_opts = set(args.opt_level)
+        rows = [row for row in rows if str(row.get("opt_level", "")) in allowed_opts]
+        if args.limit is not None:
+            rows = rows[: args.limit]
 
     verifier_cfg = VerifierConfig(
         compiler=args.compiler,

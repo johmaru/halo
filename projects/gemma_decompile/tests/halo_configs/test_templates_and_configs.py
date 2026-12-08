@@ -3,23 +3,34 @@
 from __future__ import annotations
 
 import ast
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import jinja2
 import pytest
 import yaml
-from scripts.train.merge_sft_lora import build_merge_command, verify_merged_checkpoint
+from scripts.train.merge_sft_lora import (
+    build_merge_command,
+    resolve_adapter_dir,
+    verify_merged_checkpoint,
+)
 from scripts.train.modal_halo import (
     HALO_HOPPER_IMAGE,
     HALO_VLLM_IMAGE,
     HF_SECRET_NAME,
+    REMOTE_PROJECT_DIR,
+    VLLM_CONTAINER_ENV,
+    VLLM_IMAGE_BASE_PYTHONPATH,
     VOLUME_MOUNT,
     build_merge_lora_command,
     build_offline_grpo_command,
     build_sft_command,
     build_student_rollout_command,
     build_vllm_serve_command,
+    push_checkpoint_to_private_hub,
+    resolve_latest_checkpoint_dir,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -352,3 +363,109 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     offline_cmd = build_offline_grpo_command(model_dir="/mnt/halo/checkpoints/sft-gemma4-e4b-merged")
     assert offline_cmd[:3] == ["torchrun", "--nproc_per_node=1", "scripts/training/grpo/offline.py"]
     assert "--report_to=none" in offline_cmd
+
+    # vLLM container env must preserve Dockerfile.vllm's /opt/vllm_patches:/opt/nccl_compat.
+    assert VLLM_CONTAINER_ENV["PYTHONPATH"].startswith(VLLM_IMAGE_BASE_PYTHONPATH)
+    assert f"{REMOTE_PROJECT_DIR}/src" in VLLM_CONTAINER_ENV["PYTHONPATH"]
+
+    modal_src = (PROJECT_ROOT / "scripts" / "train" / "modal_halo.py").read_text(encoding="utf-8")
+    assert "MODAL_IMAGE_BUILDER_VERSION=2025.06" in modal_src
+    assert "cwd=REMOTE_PROJECT_DIR" in modal_src
+    assert "hub_model_id: str = \"\"" in modal_src
+
+
+def test_resolve_latest_checkpoint_and_adapter_dir(tmp_path: Path) -> None:
+    # Missing directory fails loudly.
+    with pytest.raises(FileNotFoundError):
+        resolve_latest_checkpoint_dir(tmp_path / "does_not_exist")
+    with pytest.raises(FileNotFoundError):
+        resolve_adapter_dir(tmp_path / "does_not_exist")
+
+    # Empty out_dir without checkpoints fails loudly.
+    empty_out = tmp_path / "empty_out"
+    empty_out.mkdir()
+    with pytest.raises(FileNotFoundError, match="checkpoint-<N>"):
+        resolve_latest_checkpoint_dir(empty_out, require_adapter=True)
+    with pytest.raises(FileNotFoundError, match="adapter_config.json"):
+        resolve_adapter_dir(empty_out)
+
+    # Numeric step resolution: checkpoint-100 > checkpoint-50 > checkpoint-9.
+    lora_out = tmp_path / "sft_lora_out"
+    for step in (9, 50, 100):
+        ckpt = lora_out / f"checkpoint-{step}"
+        ckpt.mkdir(parents=True)
+        (ckpt / "adapter_config.json").write_text("{}", encoding="utf-8")
+    # Incomplete checkpoint-200 lacking adapter_config.json is ignored.
+    (lora_out / "checkpoint-200").mkdir(parents=True)
+
+    assert resolve_latest_checkpoint_dir(lora_out, require_adapter=True) == (
+        lora_out / "checkpoint-100"
+    )
+    assert resolve_adapter_dir(lora_out) == lora_out / "checkpoint-100"
+
+    # Direct adapter directory returns itself.
+    direct_adapter = lora_out / "checkpoint-50"
+    assert resolve_latest_checkpoint_dir(direct_adapter, require_adapter=True) == direct_adapter
+    assert resolve_adapter_dir(direct_adapter) == direct_adapter
+
+    # Full-FT checkpoint resolution via config.json.
+    full_out = tmp_path / "sft_full_out"
+    for step in (25, 75):
+        ckpt = full_out / f"checkpoint-{step}"
+        ckpt.mkdir(parents=True)
+        (ckpt / "config.json").write_text("{}", encoding="utf-8")
+    assert resolve_latest_checkpoint_dir(full_out, require_adapter=False) == (
+        full_out / "checkpoint-75"
+    )
+    with pytest.raises(FileNotFoundError, match="adapter_config.json"):
+        resolve_latest_checkpoint_dir(full_out, require_adapter=True)
+
+
+def test_push_checkpoint_to_private_hub_enforces_private_true(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ckpt_dir = tmp_path / "merged_ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="hub_model_id"):
+        push_checkpoint_to_private_hub(local_dir=ckpt_dir, hub_model_id="   ")
+    with pytest.raises(FileNotFoundError):
+        push_checkpoint_to_private_hub(
+            local_dir=tmp_path / "missing",
+            hub_model_id="johmaru/gemma-4-e4b-sft",
+        )
+
+    calls: dict[str, Any] = {}
+
+    class _FakeHfApi:
+        def create_repo(self, **kwargs: Any) -> None:
+            calls["create_repo"] = kwargs
+
+        def upload_folder(self, **kwargs: Any) -> None:
+            calls["upload_folder"] = kwargs
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(HfApi=_FakeHfApi),
+    )
+    repo_id = push_checkpoint_to_private_hub(
+        local_dir=ckpt_dir,
+        hub_model_id="johmaru/gemma-4-e4b-decompile-sft",
+        commit_message="Upload Stage-1 SFT",
+    )
+    assert repo_id == "johmaru/gemma-4-e4b-decompile-sft"
+    assert calls["create_repo"] == {
+        "repo_id": "johmaru/gemma-4-e4b-decompile-sft",
+        "repo_type": "model",
+        "private": True,
+        "exist_ok": True,
+    }
+    assert calls["upload_folder"] == {
+        "folder_path": str(ckpt_dir),
+        "repo_id": "johmaru/gemma-4-e4b-decompile-sft",
+        "repo_type": "model",
+        "commit_message": "Upload Stage-1 SFT",
+    }

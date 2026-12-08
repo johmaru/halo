@@ -3,24 +3,30 @@
 Follows ``human-docs/modal.md`` using prebuilt Halo 1.3.0 Amazon ECR Public images,
 Modal Volume v2 (``/mnt/halo``), and ``huggingface-secret``.
 
+Note:
+    Per ``human-docs/modal.md``, use Modal Image Builder ``2025.06`` or newer
+    (e.g. ``MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run ...``) so Modal keeps its
+    runtime separate from Halo's container Python packages.
+
 Examples:
     Smoke test (3 steps of E4B LoRA SFT):
-        modal run projects/gemma_decompile/scripts/train/modal_halo.py --job smoke_sft
+        MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/gemma_decompile/scripts/train/modal_halo.py --job smoke_sft
 
-    Full Stage-1 E4B SFT (LoRA + automatic PEFT merge onto /mnt/halo):
-        modal run projects/gemma_decompile/scripts/train/modal_halo.py --job train_sft_e4b
+    Full Stage-1 E4B SFT (LoRA + automatic PEFT merge onto /mnt/halo, optional private Hub push):
+        MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/gemma_decompile/scripts/train/modal_halo.py --job train_sft_e4b --hub-model-id johmaru/gemma-4-e4b-decompile-sft
 
     Stage-2 Student K=6 rollout collection (vLLM serve + CVerifier scoring):
-        modal run projects/gemma_decompile/scripts/train/modal_halo.py --job collect_student_rollouts
+        MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/gemma_decompile/scripts/train/modal_halo.py --job collect_student_rollouts
 
     Stage-2 Offline GRPO:
-        modal run projects/gemma_decompile/scripts/train/modal_halo.py --job train_offline_grpo_e4b
+        MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run projects/gemma_decompile/scripts/train/modal_halo.py --job train_offline_grpo_e4b
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -59,6 +65,8 @@ DEFAULT_MERGED_CKPT = f"{VOLUME_MOUNT}/checkpoints/sft-gemma4-e4b-merged"
 DEFAULT_STUDENT_ROLLOUTS = f"{VOLUME_MOUNT}/rollouts/rollouts_student.jsonl"
 DEFAULT_HUB_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 
+VLLM_IMAGE_BASE_PYTHONPATH = "/opt/vllm_patches:/opt/nccl_compat"
+
 SHARED_CONTAINER_ENV: dict[str, str] = {
     "PYTHONPATH": f"{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
     "CUDA_DEVICE_MAX_CONNECTIONS": "1",
@@ -69,6 +77,92 @@ SHARED_CONTAINER_ENV: dict[str, str] = {
     "HALO_DATA_ROOT": VOLUME_MOUNT,
     "HALO_IN_CONTAINER": "1",
 }
+
+VLLM_CONTAINER_ENV: dict[str, str] = {
+    **SHARED_CONTAINER_ENV,
+    "PYTHONPATH": f"{VLLM_IMAGE_BASE_PYTHONPATH}:{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
+}
+
+_CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
+
+
+def _has_checkpoint_artifacts(path: Path, *, require_adapter: bool = False) -> bool:
+    """Return True when ``path`` directly contains adapter or model checkpoint artifacts."""
+    if (path / "adapter_config.json").is_file():
+        return True
+    if require_adapter:
+        return False
+    return (
+        (path / "config.json").is_file()
+        or (path / "model.safetensors.index.json").is_file()
+        or any(path.glob("model*.safetensors"))
+    )
+
+
+def resolve_latest_checkpoint_dir(
+    root: str | Path,
+    *,
+    require_adapter: bool = False,
+) -> Path:
+    """Resolve ``root`` or its highest-step ``checkpoint-<N>`` subdirectory containing artifacts.
+
+    Halo trainers save checkpoints under ``<output_dir>/checkpoint-<step>/`` rather than
+    directly inside ``<output_dir>``. Raises ``FileNotFoundError`` if no valid checkpoint exists.
+    """
+    base = Path(root)
+    if not base.is_dir():
+        raise FileNotFoundError(f"Checkpoint root directory does not exist: {base}")
+    if _has_checkpoint_artifacts(base, require_adapter=require_adapter):
+        return base
+
+    candidates: list[tuple[int, Path]] = []
+    for entry in base.iterdir():
+        if not entry.is_dir():
+            continue
+        match = _CHECKPOINT_DIR_RE.fullmatch(entry.name)
+        if match and _has_checkpoint_artifacts(entry, require_adapter=require_adapter):
+            candidates.append((int(match.group(1)), entry))
+
+    if not candidates:
+        expected = "adapter_config.json" if require_adapter else "adapter_config.json or config.json"
+        raise FileNotFoundError(
+            f"No valid checkpoint directory containing {expected} found under {base} "
+            "(expected direct artifacts or checkpoint-<N> subdirectories)."
+        )
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
+
+
+def push_checkpoint_to_private_hub(
+    *,
+    local_dir: str | Path,
+    hub_model_id: str,
+    commit_message: str = "Upload trained Halo checkpoint",
+) -> str:
+    """Create (if needed) a strictly private HF Hub model repo and upload ``local_dir``."""
+    repo_id = hub_model_id.strip()
+    if not repo_id:
+        raise ValueError("hub_model_id must be a non-empty '<owner>/<repo>' string")
+    artifact_dir = Path(local_dir)
+    if not artifact_dir.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory to upload does not exist: {artifact_dir}")
+
+    from huggingface_hub import HfApi  # noqa: PLC0415
+
+    api = HfApi()
+    api.create_repo(
+        repo_id=repo_id,
+        repo_type="model",
+        private=True,
+        exist_ok=True,
+    )
+    api.upload_folder(
+        folder_path=str(artifact_dir),
+        repo_id=repo_id,
+        repo_type="model",
+        commit_message=commit_message,
+    )
+    return repo_id
 
 
 def ensure_volume_dirs(root: str = VOLUME_MOUNT) -> None:
@@ -311,7 +405,7 @@ if modal is not None:
         .entrypoint([])
         .apt_install("build-essential")
         .pip_install("datasets>=3.0")
-        .env(SHARED_CONTAINER_ENV)
+        .env(VLLM_CONTAINER_ENV)
         .add_local_dir(LOCAL_PROJECT_DIR, remote_path=REMOTE_PROJECT_DIR)
     )
 
@@ -355,10 +449,11 @@ if modal is not None:
         merge_lora: bool = True,
         output_name: str = "",
         merged_name: str = "sft-gemma4-e4b-merged",
+        hub_model_id: str = "",
         overwrite_output_dir: bool = False,
         extra_overrides: list[str] | None = None,
     ) -> int:
-        """Run Stage-1 Gemma-4 E4B SFT (LoRA or Full) and auto-merge LoRA adapters onto the Volume."""
+        """Run Stage-1 Gemma-4 E4B SFT (LoRA or Full), merge LoRA, and optionally push privately."""
         ensure_volume_dirs()
         os.chdir(REMOTE_WORKSPACE)
         resolved_out_name = output_name or f"sft-gemma4-e4b-{mode}"
@@ -377,14 +472,35 @@ if modal is not None:
             return proc.returncode
 
         if mode == "lora" and merge_lora:
+            adapter_ckpt = resolve_latest_checkpoint_dir(Path(out_dir), require_adapter=True)
             merged_dir = f"{VOLUME_MOUNT}/checkpoints/{merged_name}"
-            merge_cmd = build_merge_lora_command(adapter_dir=out_dir, output_dir=merged_dir)
+            merge_cmd = build_merge_lora_command(
+                adapter_dir=str(adapter_ckpt),
+                output_dir=merged_dir,
+            )
             print("Merging Stage-1 LoRA adapters:", " ".join(merge_cmd), flush=True)  # noqa: T201
             merge_proc = subprocess.run(merge_cmd, check=False)
-            volume.commit()
-            return merge_proc.returncode
+            if merge_proc.returncode != 0:
+                volume.commit()
+                return merge_proc.returncode
+            final_artifact_dir = Path(merged_dir)
+        else:
+            final_artifact_dir = resolve_latest_checkpoint_dir(
+                Path(out_dir),
+                require_adapter=(mode == "lora"),
+            )
 
         volume.commit()
+        if hub_model_id.strip():
+            print(  # noqa: T201
+                f"Pushing {final_artifact_dir} to private HF Hub model repo {hub_model_id.strip()}",
+                flush=True,
+            )
+            push_checkpoint_to_private_hub(
+                local_dir=final_artifact_dir,
+                hub_model_id=hub_model_id,
+                commit_message=f"Upload Halo Stage-1 SFT ({mode}) checkpoint",
+            )
         return 0
 
     @app.function(
@@ -447,7 +563,7 @@ if modal is not None:
             env = dict(os.environ)
             env["PYTHONPATH"] = f"{REMOTE_PROJECT_DIR}:{REMOTE_PROJECT_DIR}/src:{REMOTE_WORKSPACE}"
             print("Running Student rollouts:", " ".join(rollout_cmd), flush=True)  # noqa: T201
-            proc = subprocess.run(rollout_cmd, env=env, check=False)
+            proc = subprocess.run(rollout_cmd, cwd=REMOTE_PROJECT_DIR, env=env, check=False)
             return proc.returncode
         finally:
             if vllm_proc.poll() is None:
@@ -470,6 +586,7 @@ if modal is not None:
         model_dir: str = DEFAULT_MERGED_CKPT,
         output_name: str = "offline-grpo-gemma4-e4b-lora",
         dataset_override: str = "",
+        hub_model_id: str = "",
         overwrite_output_dir: bool = False,
         extra_overrides: list[str] | None = None,
     ) -> int:
@@ -500,6 +617,14 @@ if modal is not None:
         print("Running train_offline_grpo_e4b:", " ".join(cmd), flush=True)  # noqa: T201
         try:
             proc = subprocess.run(cmd, check=False)
+            if proc.returncode == 0 and hub_model_id.strip():
+                latest_ckpt = resolve_latest_checkpoint_dir(Path(out_dir))
+                volume.commit()
+                push_checkpoint_to_private_hub(
+                    local_dir=latest_ckpt,
+                    hub_model_id=hub_model_id,
+                    commit_message="Upload Halo Stage-2 Offline GRPO checkpoint",
+                )
             return proc.returncode
         finally:
             if tmp_cfg is not None and tmp_cfg.exists():
@@ -512,6 +637,7 @@ if modal is not None:
         mode: str = "lora",
         max_steps: int = 3,
         merge_lora: bool = True,
+        hub_model_id: str = "",
         model_dir: str = DEFAULT_MERGED_CKPT,
         n_samples: int = 6,
         concurrency: int = 16,
@@ -522,7 +648,11 @@ if modal is not None:
         if job == "smoke_sft":
             rc = smoke_sft.remote(mode=mode, max_steps=max_steps)
         elif job == "train_sft_e4b":
-            rc = train_sft_e4b.remote(mode=mode, merge_lora=merge_lora)
+            rc = train_sft_e4b.remote(
+                mode=mode,
+                merge_lora=merge_lora,
+                hub_model_id=hub_model_id,
+            )
         elif job == "collect_student_rollouts":
             rc = collect_student_rollouts.remote(
                 model_dir=model_dir,
@@ -534,6 +664,7 @@ if modal is not None:
             rc = train_offline_grpo_e4b.remote(
                 model_dir=model_dir,
                 dataset_override=dataset_override,
+                hub_model_id=hub_model_id,
             )
         else:
             raise SystemExit(

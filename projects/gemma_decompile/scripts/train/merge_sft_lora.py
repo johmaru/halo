@@ -14,12 +14,37 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 _VALID_DTYPES: tuple[str, ...] = ("bfloat16", "float16", "float32")
 _DEFAULT_HALO_DIR: Path = Path(__file__).resolve().parents[4]
+_CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
+
+
+def resolve_adapter_dir(adapter_dir: Path) -> Path:
+    """Resolve ``adapter_dir`` or its latest ``checkpoint-<N>`` subdir with ``adapter_config.json``."""
+    if not adapter_dir.is_dir():
+        raise FileNotFoundError(f"Adapter directory not found: {adapter_dir}")
+    if (adapter_dir / "adapter_config.json").is_file():
+        return adapter_dir
+
+    candidates: list[tuple[int, Path]] = []
+    for entry in adapter_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        match = _CHECKPOINT_DIR_RE.fullmatch(entry.name)
+        if match and (entry / "adapter_config.json").is_file():
+            candidates.append((int(match.group(1)), entry))
+
+    if not candidates:
+        raise FileNotFoundError(
+            f"No adapter_config.json found in {adapter_dir} or any checkpoint-<N> subdirectory."
+        )
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
 
 
 def build_merge_command(
@@ -145,8 +170,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for merging SFT LoRA adapters before GRPO training or vLLM serving."""
     args = build_parser().parse_args(argv)
+    resolved_adapter_dir = args.adapter_dir
+    if not args.dry_run:
+        resolved_adapter_dir = resolve_adapter_dir(args.adapter_dir)
+    elif args.adapter_dir.is_dir():
+        try:
+            resolved_adapter_dir = resolve_adapter_dir(args.adapter_dir)
+        except FileNotFoundError:
+            resolved_adapter_dir = args.adapter_dir
+
     cmd, env = build_merge_command(
-        adapter_dir=args.adapter_dir,
+        adapter_dir=resolved_adapter_dir,
         output_dir=args.output_dir,
         halo_dir=args.halo_dir,
         dtype=args.dtype,
@@ -158,8 +192,6 @@ def main(argv: list[str] | None = None) -> int:
         print("DRY-RUN command:", " ".join(cmd))  # noqa: T201
         return 0
 
-    if not args.adapter_dir.is_dir():
-        raise FileNotFoundError(f"Adapter directory not found: {args.adapter_dir}")
     subprocess.run(cmd, env=env, check=True)
     verify_merged_checkpoint(args.output_dir)
     print(f"Verified standalone merged checkpoint at: {args.output_dir}")  # noqa: T201

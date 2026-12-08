@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prompts.decompile import SYSTEM_PROMPT
+from scripts.eval_baseline.openai_client import ChatCompletionOutput, OpenAIChatConfig
 from scripts.offline_prep.compile_elf import CompiledElfArtifact
 from scripts.offline_prep.hard_holdout_seeds import HARD_HOLDOUT_FUNCTIONS
 from scripts.offline_prep.holdout_seeds import EVAL_HOLDOUT_FUNCTIONS
@@ -27,6 +29,7 @@ from scripts.train_prep.endpoint import (
     resolve_api_key,
     validate_open_weight_model,
 )
+from scripts.train_prep.generate_rollouts import _sample_single_rollout, build_rollout_messages
 from scripts.train_prep.leak_gate import (
     DEFAULT_HOLDOUT_MANIFESTS,
     HoldoutLeakGate,
@@ -569,3 +572,63 @@ def test_upload_hf_dataset_cards_and_frontmatter_merge() -> None:
     merged = merge_frontmatter_and_body(existing, train_card)
     assert merged.startswith("---\nconfigs:\n- config_name: sft\n---\n\n# johmaru/gemma-decompile-halo")
     assert "# Old body" not in merged
+
+
+def test_generate_rollouts_prepends_system_prompt_for_env_grpo_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # env_grpo rows store prompt=[{"role": "user", ...}] without SYSTEM_PROMPT.
+    env_grpo_row: dict[str, Any] = {
+        "func_id": "tr_demo_01",
+        "symbol_name": "tr_demo_fn",
+        "opt_level": "O2",
+        "category": "train_bitwise",
+        "prompt": [{"role": "user", "content": "Decompile tr_demo_fn"}],
+        "test_harness": '#include "halo_harness.h"\nint main(void){return 0;}',
+        "expected_tests": 1,
+    }
+    msgs = build_rollout_messages(env_grpo_row)
+    assert len(msgs) == 2
+    assert msgs[0] == {"role": "system", "content": SYSTEM_PROMPT}
+    assert msgs[1] == {"role": "user", "content": "Decompile tr_demo_fn"}
+    # Original row["prompt"] must not be mutated in place.
+    assert len(env_grpo_row["prompt"]) == 1
+
+    # Rows that already include a system message must not get a duplicate.
+    with_sys_row = {
+        **env_grpo_row,
+        "prompt": [
+            {"role": "system", "content": "Custom system"},
+            {"role": "user", "content": "Decompile tr_demo_fn"},
+        ],
+    }
+    msgs_existing = build_rollout_messages(with_sys_row)
+    assert len(msgs_existing) == 2
+    assert msgs_existing[0]["content"] == "Custom system"
+
+    # End-to-end check through _sample_single_rollout.
+    captured_messages: list[list[dict[str, str]]] = []
+
+    def _fake_chat(
+        messages: list[dict[str, str]],
+        _config: OpenAIChatConfig,
+    ) -> ChatCompletionOutput:
+        captured_messages.append(messages)
+        return ChatCompletionOutput(
+            raw_response_text="```c\n#include <stdint.h>\nint32_t tr_demo_fn(void) { return 0; }\n```",
+            prompt_tokens=100,
+            completion_tokens=20,
+        )
+
+    monkeypatch.setattr("scripts.train_prep.generate_rollouts.call_chat_completion", _fake_chat)
+    rec = _sample_single_rollout(
+        env_grpo_row,
+        role="student",
+        sample_index=0,
+        chat_config=OpenAIChatConfig(base_url="http://127.0.0.1:8000/v1", model="gemma-4-e4b"),
+        verifier=CVerifier(),
+    )
+    assert rec["api_error"] == ""
+    assert len(captured_messages) == 1
+    assert captured_messages[0][0] == {"role": "system", "content": SYSTEM_PROMPT}
+    assert captured_messages[0][1] == {"role": "user", "content": "Decompile tr_demo_fn"}

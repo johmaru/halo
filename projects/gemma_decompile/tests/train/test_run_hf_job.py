@@ -1,0 +1,335 @@
+"""CPU unit tests for the Hugging Face Jobs E4B launcher (``run_hf_job.py``)."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from scripts.train import run_hf_job
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _extract_secret_names(cmd: list[str]) -> list[str]:
+    """Return every secret name passed via ``--secrets <NAME>`` in an ``hf jobs run`` argv."""
+    secrets: list[str] = []
+    for idx, token in enumerate(cmd):
+        if token == "--secrets" and idx + 1 < len(cmd):
+            secrets.append(cmd[idx + 1])
+    return secrets
+
+
+def _extract_env_map(cmd: list[str]) -> dict[str, str]:
+    """Return ``KEY -> VALUE`` pairs passed via ``-e KEY=VALUE`` in an ``hf jobs run`` argv."""
+    env_map: dict[str, str] = {}
+    for idx, token in enumerate(cmd):
+        if token == "-e" and idx + 1 < len(cmd):
+            key, _, val = cmd[idx + 1].partition("=")
+            env_map[key] = val
+    return env_map
+
+
+def test_smoke_sft_command_construction_defaults() -> None:
+    cmd = run_hf_job.build_hf_job_command(mode="smoke_sft")
+
+    assert cmd[:4] == ["hf", "jobs", "run", "--detach"]
+    assert "--flavor" in cmd and cmd[cmd.index("--flavor") + 1] == "h200"
+    assert "--timeout" in cmd and cmd[cmd.index("--timeout") + 1] == "30m"
+    assert "--name" in cmd and cmd[cmd.index("--name") + 1] == "halo-e4b-smoke-lora-h200"
+    assert "-v" in cmd and cmd[cmd.index("-v") + 1] == "hf://buckets/johmaru/halo-runs:/outputs"
+    assert run_hf_job.HALO_HOPPER_IMAGE in cmd
+
+    secrets = _extract_secret_names(cmd)
+    assert secrets == ["HF_TOKEN", "GITHUB_TOKEN"]
+    assert "WANDB_API_KEY" not in secrets
+
+    env_map = _extract_env_map(cmd)
+    assert env_map["HF_HOME"] == "/outputs/hf"
+    assert env_map["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert env_map["HALO_IN_CONTAINER"] == "1"
+    assert env_map["PYTHONPATH"] == "/workspace:/workspace/projects/gemma_decompile/src"
+
+    sep_idx = cmd.index("--")
+    assert cmd[sep_idx + 1 : sep_idx + 5] == ["bash", "-euo", "pipefail", "-c"]
+    script = cmd[sep_idx + 5]
+
+    assert "set -x" not in script
+    assert "https://github.com/johmaru/halo-private.git" in script
+    assert "--branch work" in script
+    assert "sparse-checkout set projects/gemma_decompile" in script
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "sft")' in script
+    assert "halo launch sft projects/gemma_decompile/configs/halo/sft_gemma4_e4b_lora.yaml --" in script
+    assert "--output_dir=/outputs/checkpoints/smoke-sft-gemma4-e4b" in script
+    assert "--report_to=none" in script
+    assert "--max_steps=3" in script
+    assert "--save_steps=3" in script
+    assert "--eval_steps=3" in script
+    assert "--overwrite_output_dir=true" in script
+    assert "LATEST_CKPT=$(" in script
+    assert 'Path("/outputs/checkpoints/smoke-sft-gemma4-e4b")' in script
+    assert 'Smoke checkpoint verified at ${LATEST_CKPT}' in script
+    assert "merge_sft_lora.py" not in script
+    assert "upload_folder" not in script
+
+
+def test_smoke_sft_blackwell_and_multigpu_flavors() -> None:
+    blackwell_cmd = run_hf_job.build_hf_job_command(
+        mode="smoke_sft",
+        flavor="rtx-pro-6000",
+        max_steps=5,
+        hub_dataset="johmaru/gemma-decompile-halo",
+        hub_dataset_config="sft",
+    )
+    assert run_hf_job.HALO_BLACKWELL_IMAGE in blackwell_cmd
+    blackwell_script = blackwell_cmd[-1]
+    assert "--attn_implementation=sdpa" in blackwell_script
+    assert "--max_steps=5" in blackwell_script
+    assert "--nproc" not in blackwell_script
+
+    multi_cmd = run_hf_job.build_hf_job_command(
+        mode="smoke_sft",
+        flavor="h200x4",
+        extra_overrides=("--dataloader_num_workers=0",),
+    )
+    assert run_hf_job.HALO_HOPPER_IMAGE in multi_cmd
+    multi_script = multi_cmd[-1]
+    assert "--nproc 4" in multi_script
+    assert "--dataloader_num_workers=0" in multi_script
+
+
+def test_train_sft_e4b_lora_with_merge_and_optional_private_hub_push() -> None:
+    cmd_no_push = run_hf_job.build_hf_job_command(
+        mode="train_sft_e4b",
+        variant="lora",
+        merge_lora=True,
+    )
+    assert "--timeout" in cmd_no_push and cmd_no_push[cmd_no_push.index("--timeout") + 1] == "4h"
+    script_no_push = cmd_no_push[-1]
+    assert "projects/gemma_decompile/configs/halo/sft_gemma4_e4b_lora.yaml" in script_no_push
+    assert "--output_dir=/outputs/checkpoints/sft-gemma4-e4b-lora" in script_no_push
+    assert "--report_to=none" in script_no_push
+    assert "--max_steps=" not in script_no_push
+    assert "LATEST_CKPT=$(" in script_no_push
+    assert 'Path("/outputs/checkpoints/sft-gemma4-e4b-lora")' in script_no_push
+    assert "/workspace/projects/gemma_decompile/scripts/train/merge_sft_lora.py" in script_no_push
+    assert '--adapter-dir "${LATEST_CKPT}"' in script_no_push
+    assert "--output-dir /outputs/checkpoints/sft-gemma4-e4b-merged" in script_no_push
+    assert "--halo-dir /workspace" in script_no_push
+    assert "upload_folder" not in script_no_push
+
+    cmd_push_merged = run_hf_job.build_hf_job_command(
+        mode="train_sft_e4b",
+        variant="lora",
+        merge_lora=True,
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-sft-merged",
+    )
+    script_push_merged = cmd_push_merged[-1]
+    assert (
+        'create_repo(repo_id="johmaru/gemma4-e4b-decompile-sft-merged", repo_type="model", private=True, exist_ok=True)'
+        in script_push_merged
+    )
+    assert "upload_folder(folder_path=folder," in script_push_merged
+    assert script_push_merged.rstrip().endswith("/outputs/checkpoints/sft-gemma4-e4b-merged")
+
+    cmd_push_adapter = run_hf_job.build_hf_job_command(
+        mode="train_sft_e4b",
+        variant="lora",
+        merge_lora=False,
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-sft-lora",
+    )
+    script_push_adapter = cmd_push_adapter[-1]
+    assert "merge_sft_lora.py" not in script_push_adapter
+    assert "private=True" in script_push_adapter
+    assert script_push_adapter.rstrip().endswith('"${LATEST_CKPT}"')
+
+
+def test_train_sft_e4b_full_variant_skips_merge_and_supports_private_push() -> None:
+    cmd = run_hf_job.build_hf_job_command(
+        mode="train_sft_e4b",
+        variant="full",
+        flavor="h200x2",
+        merge_lora=True,
+        overwrite_output_dir=True,
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-sft-full",
+        report_to="wandb",
+        use_github_secret=False,
+        detach=False,
+        ssh=True,
+    )
+    assert "--detach" not in cmd
+    assert "--ssh" in cmd
+    secrets = _extract_secret_names(cmd)
+    assert secrets == ["HF_TOKEN", "WANDB_API_KEY"]
+
+    script = cmd[-1]
+    assert "projects/gemma_decompile/configs/halo/sft_gemma4_e4b_full.yaml" in script
+    assert "--nproc 2" in script
+    assert "--output_dir=/outputs/checkpoints/sft-gemma4-e4b-full" in script
+    assert "--report_to=wandb" in script
+    assert "--overwrite_output_dir=true" in script
+    assert "LATEST_CKPT=$(" in script
+    assert 'Path("/outputs/checkpoints/sft-gemma4-e4b-full")' in script
+    assert "merge_sft_lora.py" not in script
+    assert "private=True" in script
+    assert script.rstrip().endswith('"${LATEST_CKPT}"')
+
+
+def test_latest_checkpoint_resolver_handles_numeric_steps_direct_and_missing(tmp_path: Path) -> None:
+    code = run_hf_job.build_resolve_latest_checkpoint_code(str(tmp_path))
+
+    # Empty output_dir must fail loudly.
+    proc_empty = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc_empty.returncode != 0
+    assert "No valid checkpoint found" in proc_empty.stderr
+
+    # Numeric step sorting: checkpoint-100 must beat checkpoint-50 (and incomplete checkpoint-200 is ignored).
+    for name, has_marker in (("checkpoint-50", True), ("checkpoint-100", True), ("checkpoint-200", False)):
+        ckpt_dir = tmp_path / name
+        ckpt_dir.mkdir()
+        if has_marker:
+            (ckpt_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    proc_steps = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc_steps.returncode == 0
+    assert Path(proc_steps.stdout.strip()) == tmp_path / "checkpoint-100"
+
+    # Direct checkpoint directory fallback when no checkpoint-<N> subdirectories exist.
+    direct_dir = tmp_path / "direct_only"
+    direct_dir.mkdir()
+    (direct_dir / "config.json").write_text("{}", encoding="utf-8")
+    code_direct = run_hf_job.build_resolve_latest_checkpoint_code(str(direct_dir))
+    proc_direct = subprocess.run([sys.executable, "-c", code_direct], capture_output=True, text=True, check=False)
+    assert proc_direct.returncode == 0
+    assert Path(proc_direct.stdout.strip()) == direct_dir
+
+
+def test_dry_run_skips_subprocess_and_never_leaks_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel_hf = "hf_SUPER_SECRET_TOKEN_12345"
+    sentinel_gh = "ghp_SUPER_SECRET_GITHUB_67890"
+    sentinel_wb = "wandb_SUPER_SECRET_KEY_ABCDE"
+    monkeypatch.setenv("HF_TOKEN", sentinel_hf)
+    monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
+    monkeypatch.setenv("WANDB_API_KEY", sentinel_wb)
+
+    called: list[Any] = []
+
+    def _forbid_run(*args: Any, **kwargs: Any) -> Any:
+        called.append((args, kwargs))
+        raise AssertionError("subprocess.run must not be called in --dry-run mode")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_run)
+
+    rc = run_hf_job.main(
+        [
+            "train_sft_e4b",
+            "--variant",
+            "lora",
+            "--report-to",
+            "wandb",
+            "--push-to-hub",
+            "--hub-model-id",
+            "johmaru/gemma4-e4b-sft-private",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert called == []
+
+    captured = capsys.readouterr()
+    assert captured.out.startswith("[DRY-RUN] hf jobs run ")
+    assert "--secrets HF_TOKEN" in captured.out
+    assert "--secrets GITHUB_TOKEN" in captured.out
+    assert "--secrets WANDB_API_KEY" in captured.out
+    for secret in (sentinel_hf, sentinel_gh, sentinel_wb):
+        assert secret not in captured.out
+        assert secret not in captured.err
+
+
+def test_non_dry_run_executes_subprocess_and_propagates_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    captured_calls: list[tuple[list[str], bool]] = []
+
+    def _fake_run(cmd: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        captured_calls.append((cmd, check))
+        return subprocess.CompletedProcess(args=cmd, returncode=7)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rc = run_hf_job.main(["smoke_sft", "--variant", "lora", "--max-steps", "3"])
+    assert rc == 7
+    assert len(captured_calls) == 1
+    invoked_cmd, invoked_check = captured_calls[0]
+    assert invoked_check is False
+    assert invoked_cmd[:3] == ["hf", "jobs", "run"]
+    assert "--max_steps=3" in invoked_cmd[-1]
+    assert "Submitting HF Job:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"mode": "invalid_mode"}, "Unsupported mode"),
+        ({"mode": "smoke_sft", "variant": "qlora"}, "Unsupported variant"),
+        ({"mode": "smoke_sft", "flavor": "a100"}, "Unsupported HF Jobs flavor"),
+        ({"mode": "smoke_sft", "branch": "../evil"}, "Invalid git branch"),
+        ({"mode": "smoke_sft", "branch": "work; rm -rf /"}, "Invalid git branch"),
+        ({"mode": "smoke_sft", "branch": "-leading-dash"}, "Invalid git branch"),
+        ({"mode": "smoke_sft", "branch": "bad.lock"}, "Invalid git branch"),
+        ({"mode": "smoke_sft", "repo_url": "http://github.com/johmaru/halo-private.git"}, "Invalid --repo-url"),
+        (
+            {"mode": "smoke_sft", "repo_url": "https://ghp_secret@github.com/johmaru/halo-private.git"},
+            "Do not embed credentials",
+        ),
+        ({"mode": "smoke_sft", "bucket": "invalid-bucket-no-owner"}, "Invalid bucket"),
+        ({"mode": "smoke_sft", "timeout": "forever"}, "Invalid timeout"),
+        ({"mode": "smoke_sft", "max_steps": 0}, "max_steps must be >= 1"),
+        ({"mode": "smoke_sft", "report_to": "none,wandb"}, "cannot be combined"),
+        ({"mode": "smoke_sft", "extra_overrides": ("--hub_token=hf_abc",)}, "disallowed"),
+        ({"mode": "smoke_sft", "extra_overrides": ("--hub-token=hf_abc",)}, "disallowed"),
+        ({"mode": "smoke_sft", "extra_overrides": ("--push-to-hub=true",)}, "disallowed"),
+        ({"mode": "smoke_sft", "extra_overrides": ("--hub-private-repo=false",)}, "disallowed"),
+        ({"mode": "smoke_sft", "push_to_hub": True, "hub_model_id": "johmaru/m"}, "smoke_sft does not support"),
+        ({"mode": "train_sft_e4b", "push_to_hub": True}, "--push-to-hub requires --hub-model-id"),
+        ({"mode": "train_sft_e4b", "hub_model_id": "johmaru/m"}, "--hub-model-id requires --push-to-hub"),
+        ({"mode": "train_sft_e4b", "push_to_hub": True, "hub_model_id": "badrepo"}, "Invalid hub_model_id"),
+    ],
+)
+def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        run_hf_job.build_hf_job_command(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["unknown_mode"],
+        ["smoke_sft", "--variant", "invalid"],
+        ["smoke_sft", "--branch", "bad;branch"],
+        ["train_sft_e4b", "--push-to-hub"],
+        ["train_sft_e4b", "--hub-model-id", "johmaru/private-model"],
+    ],
+)
+def test_cli_rejects_invalid_arguments_cleanly(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        run_hf_job.main(argv)
+    assert exc_info.value.code != 0
+
+
+def test_referenced_sft_configs_exist_and_align_with_hub_dataset() -> None:
+    for variant, rel_path in run_hf_job.SFT_CONFIGS.items():
+        cfg_path = PROJECT_ROOT.parent.parent / rel_path
+        assert cfg_path.is_file(), f"Missing SFT config for {variant}: {cfg_path}"
+        parsed = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        assert parsed["dataset"] == f"{run_hf_job.DEFAULT_HUB_TRAIN_REPO}:{run_hf_job.DEFAULT_HUB_TRAIN_CONFIG}"
+        assert parsed["report_to"] == "none"

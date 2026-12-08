@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-from prompts.decompile import build_decompile_messages
+from prompts.decompile import SYSTEM_PROMPT, build_decompile_messages
 from verifier.extractor import strip_thinking_blocks
 from verifier.models import VerificationTask, VerifierConfig
 from verifier.verifier import CVerifier
@@ -138,6 +138,22 @@ def _atomic_write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     os.replace(tmp, path)
 
 
+def build_rollout_messages(row: dict[str, Any]) -> list[dict[str, str]]:
+    """Build chat messages for rollout sampling, prepending ``SYSTEM_PROMPT`` when absent."""
+    raw_prompt = row.get("prompt")
+    if isinstance(raw_prompt, list) and raw_prompt:
+        messages = [dict(m) for m in raw_prompt]
+        has_system = any(str(m.get("role", "")).strip().lower() == "system" for m in messages)
+        if not has_system:
+            messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+        return messages
+    return build_decompile_messages(
+        symbol_name=str(row["symbol_name"]),
+        asm=str(row["asm"]),
+        ghidra_pseudo_c=str(row["ghidra_pseudo_c"]),
+    )
+
+
 def _sample_single_rollout(
     row: dict[str, Any],
     *,
@@ -146,14 +162,7 @@ def _sample_single_rollout(
     chat_config: OpenAIChatConfig,
     verifier: CVerifier,
 ) -> dict[str, Any]:
-    if isinstance(row.get("prompt"), list) and row["prompt"]:
-        messages = [dict(m) for m in row["prompt"]]
-    else:
-        messages = build_decompile_messages(
-            symbol_name=str(row["symbol_name"]),
-            asm=str(row["asm"]),
-            ghidra_pseudo_c=str(row["ghidra_pseudo_c"]),
-        )
+    messages = build_rollout_messages(row)
     t0 = time.perf_counter()
     raw_response = ""
     prompt_toks: int | None = None

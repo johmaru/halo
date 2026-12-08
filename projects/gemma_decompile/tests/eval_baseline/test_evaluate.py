@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import pytest
 from scripts.eval_baseline.evaluate import (
+    is_loopback_url,
     load_eval_dataset,
     parse_hub_dataset_spec,
+    resolve_eval_api_key,
 )
 from scripts.eval_baseline.evaluate import (
     main as evaluate_main,
@@ -574,11 +578,84 @@ def test_parse_and_load_hub_eval_dataset(monkeypatch: pytest.MonkeyPatch) -> Non
         captured["call"] = (repo_id, config_name, split)
         return _FakeDataset([{"func_id": "f1"}, {"func_id": "f2"}, {"func_id": "f3"}])
 
-    import sys  # noqa: PLC0415
-    import types  # noqa: PLC0415
-
     fake_mod = types.SimpleNamespace(load_dataset=_fake_load_dataset)
     monkeypatch.setitem(sys.modules, "datasets", fake_mod)
     rows = load_eval_dataset("johmaru/gemma-decompile-eval:standard", limit=2)
     assert captured["call"] == ("johmaru/gemma-decompile-eval", "standard", "test")
     assert [r["func_id"] for r in rows] == ["f1", "f2"]
+
+    # Explicit split override takes precedence over @split in spec.
+    assert parse_hub_dataset_spec(
+        "johmaru/gemma-decompile-eval:hard@validation",
+        split="train",
+    ) == ("johmaru/gemma-decompile-eval", "hard", "train")
+    rows_override = load_eval_dataset(
+        "johmaru/gemma-decompile-eval:hard@validation",
+        split="train",
+        limit=1,
+    )
+    assert captured["call"] == ("johmaru/gemma-decompile-eval", "hard", "train")
+    assert [r["func_id"] for r in rows_override] == ["f1"]
+
+
+def test_load_eval_dataset_friendly_errors_for_missing_datasets_and_private_hub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "datasets", None)
+    with pytest.raises(RuntimeError, match="datasets"):
+        load_eval_dataset("johmaru/gemma-decompile-eval:standard")
+
+    def _fail_load(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("401 Client Error: Unauthorized for private repo")
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_fail_load))
+    with pytest.raises(RuntimeError, match="HF_TOKEN"):
+        load_eval_dataset("johmaru/gemma-decompile-eval:standard")
+
+
+def test_evaluate_non_loopback_api_key_fail_fast(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for local_url in (
+        "http://127.0.0.1:8000/v1",
+        "http://localhost:8000/v1",
+        "http://[::1]:8000/v1",
+        "http://0.0.0.0:8000/v1",
+    ):
+        assert is_loopback_url(local_url)
+    assert not is_loopback_url("https://inference.baseten.co/v1")
+    assert not is_loopback_url("https://openrouter.ai/api/v1")
+
+    monkeypatch.delenv("BASETEN_API_KEY", raising=False)
+    assert resolve_eval_api_key("http://127.0.0.1:8000/v1", "BASETEN_API_KEY") == "EMPTY"
+    assert resolve_eval_api_key("http://localhost:8000/v1", "") == "EMPTY"
+
+    with pytest.raises(ValueError, match="BASETEN_API_KEY"):
+        resolve_eval_api_key("https://inference.baseten.co/v1", "BASETEN_API_KEY")
+    with pytest.raises(ValueError, match="Non-loopback"):
+        resolve_eval_api_key("https://openrouter.ai/api/v1", "")
+
+    ds_path = tmp_path / "mini.jsonl"
+    _make_sample_dataset(ds_path)
+    with pytest.raises(ValueError, match="BASETEN_API_KEY"):
+        evaluate_main(
+            [
+                "--dataset",
+                str(ds_path),
+                "--mode",
+                "openai_api",
+                "--base-url",
+                "https://inference.baseten.co/v1",
+                "--model",
+                "google/gemma-4-E4B-it",
+                "--api-key-env",
+                "BASETEN_API_KEY",
+            ]
+        )
+
+    monkeypatch.setenv("BASETEN_API_KEY", "bt-secret-token")
+    assert (
+        resolve_eval_api_key("https://inference.baseten.co/v1", "BASETEN_API_KEY")
+        == "bt-secret-token"
+    )
