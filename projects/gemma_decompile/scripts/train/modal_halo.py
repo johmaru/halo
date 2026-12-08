@@ -53,6 +53,7 @@ HALO_VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 LOCAL_PROJECT_DIR = "projects/gemma_decompile"
 REMOTE_WORKSPACE = "/workspace"
 REMOTE_PROJECT_DIR = f"{REMOTE_WORKSPACE}/{LOCAL_PROJECT_DIR}"
+REMOTE_HALO_COMPAT_DIR = f"{REMOTE_PROJECT_DIR}/scripts/train/halo_compat"
 
 SFT_LORA_CONFIG = f"{LOCAL_PROJECT_DIR}/configs/halo/sft_gemma4_e4b_lora.yaml"
 SFT_FULL_CONFIG = f"{LOCAL_PROJECT_DIR}/configs/halo/sft_gemma4_e4b_full.yaml"
@@ -68,7 +69,7 @@ DEFAULT_HUB_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 VLLM_IMAGE_BASE_PYTHONPATH = "/opt/vllm_patches:/opt/nccl_compat"
 
 SHARED_CONTAINER_ENV: dict[str, str] = {
-    "PYTHONPATH": f"{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
+    "PYTHONPATH": f"{REMOTE_HALO_COMPAT_DIR}:{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
     "CUDA_DEVICE_MAX_CONNECTIONS": "1",
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "HF_HOME": f"{VOLUME_MOUNT}/hf",
@@ -212,10 +213,11 @@ def build_merge_lora_command(
     adapter_dir: str,
     output_dir: str = DEFAULT_MERGED_CKPT,
     dtype: str = "bfloat16",
+    streaming: bool = True,
     python_executable: str = sys.executable,
 ) -> list[str]:
     """Build the Stage-1 LoRA merge command targeting the mounted Halo workspace."""
-    return [
+    cmd = [
         python_executable,
         f"{REMOTE_PROJECT_DIR}/scripts/train/merge_sft_lora.py",
         "--adapter-dir",
@@ -227,6 +229,9 @@ def build_merge_lora_command(
         "--dtype",
         dtype,
     ]
+    if streaming:
+        cmd.append("--streaming")
+    return cmd
 
 
 def build_vllm_serve_command(

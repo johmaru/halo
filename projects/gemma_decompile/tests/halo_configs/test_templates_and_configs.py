@@ -20,7 +20,9 @@ from scripts.train.modal_halo import (
     HALO_HOPPER_IMAGE,
     HALO_VLLM_IMAGE,
     HF_SECRET_NAME,
+    REMOTE_HALO_COMPAT_DIR,
     REMOTE_PROJECT_DIR,
+    SHARED_CONTAINER_ENV,
     VLLM_CONTAINER_ENV,
     VLLM_IMAGE_BASE_PYTHONPATH,
     VOLUME_MOUNT,
@@ -249,6 +251,23 @@ def test_merge_sft_lora_command_and_checkpoint_validation(tmp_path: Path) -> Non
     assert "--streaming" in cmd
     assert str(halo_dir.resolve()) in env["PYTHONPATH"]
 
+    with pytest.raises(ValueError, match="--streaming cannot be combined"):
+        build_merge_command(
+            adapter_dir=adapter_dir,
+            output_dir=merged_dir,
+            halo_dir=halo_dir,
+            streaming=True,
+            device_map="auto",
+        )
+    with pytest.raises(ValueError, match="--streaming cannot be combined"):
+        build_merge_command(
+            adapter_dir=adapter_dir,
+            output_dir=merged_dir,
+            halo_dir=halo_dir,
+            streaming=True,
+            fp32_norms=True,
+        )
+
     merged_dir.mkdir(parents=True)
     (merged_dir / "config.json").write_text("{}", encoding="utf-8")
     (merged_dir / "model.safetensors").write_text("stub", encoding="utf-8")
@@ -345,6 +364,7 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     merge_cmd = build_merge_lora_command(adapter_dir="/mnt/halo/checkpoints/sft-lora")
     assert "--adapter-dir" in merge_cmd
     assert "--halo-dir" in merge_cmd and "/workspace" in merge_cmd
+    assert "--streaming" in merge_cmd
 
     vllm_cmd = build_vllm_serve_command(
         model_dir="/mnt/halo/checkpoints/sft-gemma4-e4b-merged",
@@ -364,6 +384,8 @@ def test_modal_halo_launcher_commands_and_constants() -> None:
     assert offline_cmd[:3] == ["torchrun", "--nproc_per_node=1", "scripts/training/grpo/offline.py"]
     assert "--report_to=none" in offline_cmd
 
+    # Training container env prepends halo_compat for Halo 1.3.0 Gemma-4 runtime fixes.
+    assert SHARED_CONTAINER_ENV["PYTHONPATH"].startswith(f"{REMOTE_HALO_COMPAT_DIR}:")
     # vLLM container env must preserve Dockerfile.vllm's /opt/vllm_patches:/opt/nccl_compat.
     assert VLLM_CONTAINER_ENV["PYTHONPATH"].startswith(VLLM_IMAGE_BASE_PYTHONPATH)
     assert f"{REMOTE_PROJECT_DIR}/src" in VLLM_CONTAINER_ENV["PYTHONPATH"]

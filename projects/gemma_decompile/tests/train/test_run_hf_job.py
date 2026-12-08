@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -51,7 +54,10 @@ def test_smoke_sft_command_construction_defaults() -> None:
     assert env_map["HF_HOME"] == "/outputs/hf"
     assert env_map["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert env_map["HALO_IN_CONTAINER"] == "1"
-    assert env_map["PYTHONPATH"] == "/workspace:/workspace/projects/gemma_decompile/src"
+    assert (
+        env_map["PYTHONPATH"]
+        == "/workspace/projects/gemma_decompile/scripts/train/halo_compat:/workspace:/workspace/projects/gemma_decompile/src"
+    )
 
     sep_idx = cmd.index("--")
     assert cmd[sep_idx + 1 : sep_idx + 5] == ["bash", "-euo", "pipefail", "-c"]
@@ -59,8 +65,10 @@ def test_smoke_sft_command_construction_defaults() -> None:
 
     assert "set -x" not in script
     assert "https://github.com/johmaru/halo-private.git" in script
-    assert "--branch work" in script
-    assert "sparse-checkout set projects/gemma_decompile" in script
+    assert '"work"' in script
+    assert '"sparse-checkout", "set", proj' in script
+    assert 'os.environ.get("GITHUB_TOKEN", "")' in script
+    assert "GIT_CONFIG_KEY_0" in script
     assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "sft")' in script
     assert "halo launch sft projects/gemma_decompile/configs/halo/sft_gemma4_e4b_lora.yaml --" in script
     assert "--output_dir=/outputs/checkpoints/smoke-sft-gemma4-e4b" in script
@@ -119,6 +127,7 @@ def test_train_sft_e4b_lora_with_merge_and_optional_private_hub_push() -> None:
     assert '--adapter-dir "${LATEST_CKPT}"' in script_no_push
     assert "--output-dir /outputs/checkpoints/sft-gemma4-e4b-merged" in script_no_push
     assert "--halo-dir /workspace" in script_no_push
+    assert "--streaming" in script_no_push
     assert "upload_folder" not in script_no_push
 
     cmd_push_merged = run_hf_job.build_hf_job_command(
@@ -253,6 +262,103 @@ def test_dry_run_skips_subprocess_and_never_leaks_secrets(
     for secret in (sentinel_hf, sentinel_gh, sentinel_wb):
         assert secret not in captured.out
         assert secret not in captured.err
+
+
+def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel_gh = "gho_SECRET_TEST_12345"
+    sentinel_hf = "hf_SECRET_TEST_12345"
+    sentinel_wb = "wandb_SECRET_TEST_12345"
+    sentinel_pypath = "/local/host/pythonpath/must_not_expand"
+    monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
+    monkeypatch.setenv("HF_TOKEN", sentinel_hf)
+    monkeypatch.setenv("WANDB_API_KEY", sentinel_wb)
+    monkeypatch.setenv("PYTHONPATH", sentinel_pypath)
+
+    commands = [
+        run_hf_job.build_hf_job_command(mode="smoke_sft", variant="lora"),
+        run_hf_job.build_hf_job_command(
+            mode="train_sft_e4b",
+            variant="lora",
+            report_to="wandb",
+            push_to_hub=True,
+            hub_model_id="johmaru/gemma4-e4b-private",
+        ),
+    ]
+    forbidden_substrings = (
+        "$GITHUB_TOKEN",
+        "${GITHUB_TOKEN}",
+        "${GITHUB_TOKEN:-}",
+        "$HF_TOKEN",
+        "${HF_TOKEN}",
+        "$WANDB_API_KEY",
+        "${WANDB_API_KEY}",
+        "$PYTHONPATH",
+        "${PYTHONPATH}",
+        sentinel_gh,
+        sentinel_hf,
+        sentinel_wb,
+        sentinel_pypath,
+    )
+    for cmd in commands:
+        rendered = run_hf_job.format_command(cmd)
+        for forbidden in forbidden_substrings:
+            assert forbidden not in rendered
+        for arg in cmd:
+            for forbidden in forbidden_substrings:
+                assert forbidden not in arg
+            # Simulate client-side $VAR / ${VAR} expansion done by `hf jobs run`.
+            assert os.path.expandvars(arg) == arg
+        script = cmd[-1]
+        shell_vars = set(re.findall(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", script))
+        assert shell_vars <= {"${LATEST_CKPT}"}
+
+
+def test_git_sync_snippet_compiles_and_sets_ephemeral_git_config_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    lines = run_hf_job.build_git_sync_commands(
+        repo_url="https://github.com/johmaru/halo-private.git",
+        branch="work",
+    )
+    assert len(lines) == 2
+    argv = shlex.split(lines[0])
+    assert argv[:2] == ["python", "-c"]
+    code = argv[2]
+    compile(code, "<git-sync>", "exec")
+
+    recorded_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd: list[str], *, check: bool = False, env: dict[str, str] | None = None) -> None:
+        assert check is True
+        assert env is not None
+        recorded_calls.append((cmd, dict(env)))
+        if cmd[:2] == ["git", "clone"]:
+            dest_proj = Path(cmd[-1]) / run_hf_job.LOCAL_PROJECT_DIR
+            dest_proj.mkdir(parents=True, exist_ok=True)
+            (dest_proj / "marker.txt").write_text("ok", encoding="utf-8")
+
+    monkeypatch.setenv("GITHUB_TOKEN", "gho_SECRET_TEST_12345")
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    dest_dir = tmp_path / "workspace" / run_hf_job.LOCAL_PROJECT_DIR
+    tmp_clone = tmp_path / "halo-repo"
+    patched_code = code.replace('"/tmp/halo-repo"', repr(str(tmp_clone))).replace(
+        f'"{run_hf_job.REMOTE_PROJECT_DIR}"', repr(str(dest_dir))
+    )
+    exec(patched_code, {})
+
+    assert len(recorded_calls) == 2
+    clone_cmd, clone_env = recorded_calls[0]
+    assert clone_cmd[:3] == ["git", "clone", "--depth"]
+    assert clone_env["GIT_TERMINAL_PROMPT"] == "0"
+    assert clone_env["GIT_CONFIG_COUNT"] == "1"
+    assert clone_env["GIT_CONFIG_KEY_0"] == "http.extraHeader"
+    assert clone_env["GIT_CONFIG_VALUE_0"].startswith("AUTHORIZATION: basic ")
+    assert "gho_SECRET_TEST_12345" not in " ".join(clone_cmd)
+    assert (dest_dir / "marker.txt").read_text(encoding="utf-8") == "ok"
+    assert not tmp_clone.exists()
 
 
 def test_non_dry_run_executes_subprocess_and_propagates_exit_code(

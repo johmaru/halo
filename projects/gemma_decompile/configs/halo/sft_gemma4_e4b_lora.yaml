@@ -6,7 +6,7 @@
 # Merge adapter before Stage-2 Offline/Env GRPO:
 #   python projects/gemma_decompile/scripts/train/merge_sft_lora.py \
 #     --adapter-dir checkpoints/sft-gemma4-e4b-lora \
-#     --output-dir checkpoints/sft-gemma4-e4b-merged
+#     --output-dir checkpoints/sft-gemma4-e4b-merged --streaming
 
 # --- Model ---
 model_name_or_path: google/gemma-4-E4B-it

@@ -70,6 +70,7 @@ BUCKET_MOUNT = "/outputs"
 REMOTE_WORKSPACE = "/workspace"
 LOCAL_PROJECT_DIR = "projects/gemma_decompile"
 REMOTE_PROJECT_DIR = f"{REMOTE_WORKSPACE}/{LOCAL_PROJECT_DIR}"
+REMOTE_HALO_COMPAT_DIR = f"{REMOTE_PROJECT_DIR}/scripts/train/halo_compat"
 
 DEFAULT_REPO_URL = "https://github.com/johmaru/halo-private.git"
 DEFAULT_BRANCH = "work"
@@ -100,7 +101,7 @@ DEFAULT_CONTAINER_ENV: dict[str, str] = {
     "TMPDIR": f"{BUCKET_MOUNT}/tmp",
     "HALO_DATA_ROOT": BUCKET_MOUNT,
     "HALO_IN_CONTAINER": "1",
-    "PYTHONPATH": f"{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
+    "PYTHONPATH": f"{REMOTE_HALO_COMPAT_DIR}:{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
 }
 
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -230,32 +231,39 @@ def build_git_sync_commands(
 ) -> list[str]:
     """Build shell lines to sparsely clone ``projects/gemma_decompile`` into ``/workspace``.
 
-    Authenticates with ``$GITHUB_TOKEN`` via an ephemeral ``http.extraHeader`` when present so
-    tokens never appear in CLI arguments, URLs, logs, or ``.git/config``.
+    Reads ``GITHUB_TOKEN`` inside the container via Python's ``os.environ`` (never shell
+    ``$GITHUB_TOKEN`` / ``${GITHUB_TOKEN}``, which ``hf jobs run`` expands client-side into
+    the Job spec) and passes an ephemeral ``http.extraHeader`` via ``GIT_CONFIG_*`` env vars
+    so tokens never appear in Job specs, CLI arguments, URLs, logs, or ``.git/config``.
     """
     validate_repo_url(repo_url)
     validate_branch(branch)
-    q_branch = shlex.quote(branch)
-    q_url = shlex.quote(repo_url)
-    q_proj = shlex.quote(LOCAL_PROJECT_DIR)
-    q_dest = shlex.quote(REMOTE_PROJECT_DIR)
-    q_parent = shlex.quote(f"{REMOTE_WORKSPACE}/projects")
+    url_json = json.dumps(repo_url)
+    branch_json = json.dumps(branch)
+    proj_json = json.dumps(LOCAL_PROJECT_DIR)
+    dest_json = json.dumps(REMOTE_PROJECT_DIR)
+    code = (
+        "import base64, os, shutil, subprocess; "
+        f"url, branch, proj, dest = {url_json}, {branch_json}, {proj_json}, {dest_json}; "
+        'tmp = "/tmp/halo-repo"; '
+        "shutil.rmtree(tmp, ignore_errors=True); "
+        'env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}; '
+        'tok = os.environ.get("GITHUB_TOKEN", ""); '
+        "env.update({"
+        '"GIT_CONFIG_COUNT": "1", '
+        '"GIT_CONFIG_KEY_0": "http.extraHeader", '
+        '"GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{tok}".encode()).decode()'
+        "}) if tok else None; "
+        'subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, "--single-branch", '
+        '"--filter=blob:none", "--sparse", url, tmp], check=True, env=env); '
+        'subprocess.run(["git", "-C", tmp, "sparse-checkout", "set", proj], check=True, env=env); '
+        "shutil.rmtree(dest, ignore_errors=True); "
+        "os.makedirs(os.path.dirname(dest), exist_ok=True); "
+        "shutil.copytree(os.path.join(tmp, proj), dest, symlinks=True); "
+        "shutil.rmtree(tmp, ignore_errors=True)"
+    )
     return [
-        "AUTH_ARGS=()",
-        'if [ -n "${GITHUB_TOKEN:-}" ]; then',
-        '  AUTH_B64=$(printf \'x-access-token:%s\' "$GITHUB_TOKEN" | base64 | tr -d \'\\n\')',
-        '  AUTH_ARGS=(-c "http.extraHeader=AUTHORIZATION: basic ${AUTH_B64}")',
-        "fi",
-        "rm -rf /tmp/halo-repo",
-        (
-            'GIT_TERMINAL_PROMPT=0 git "${AUTH_ARGS[@]}" clone --depth 1 '
-            f"--branch {q_branch} --single-branch --filter=blob:none --sparse {q_url} /tmp/halo-repo"
-        ),
-        f'GIT_TERMINAL_PROMPT=0 git -C /tmp/halo-repo "${{AUTH_ARGS[@]}}" sparse-checkout set {q_proj}',
-        f"rm -rf {q_dest} && mkdir -p {q_parent}",
-        f"cp -a /tmp/halo-repo/{LOCAL_PROJECT_DIR} {q_dest}",
-        "rm -rf /tmp/halo-repo",
-        "unset AUTH_B64 AUTH_ARGS",
+        shlex.join(["python", "-c", code]),
         f"cd {shlex.quote(REMOTE_WORKSPACE)}",
     ]
 
@@ -361,11 +369,16 @@ def build_merge_lora_command(
     adapter_dir: str,
     output_dir: str,
     dtype: str = "bfloat16",
+    streaming: bool = True,
 ) -> list[str]:
-    """Build the in-container ``merge_sft_lora.py`` command for Stage-1 LoRA merging."""
+    """Build the in-container ``merge_sft_lora.py`` command for Stage-1 LoRA merging.
+
+    Defaults to ``--streaming`` so Halo folds LoRA weights shard-by-shard using only a zero-RAM
+    meta shell (avoiding full-model RAM spikes and sub-model attention quirks).
+    """
     if dtype not in VALID_MERGE_DTYPES:
         raise ValueError(f"Unsupported merge dtype {dtype!r}; expected one of {VALID_MERGE_DTYPES}")
-    return [
+    cmd = [
         "python",
         f"{REMOTE_PROJECT_DIR}/scripts/train/merge_sft_lora.py",
         "--adapter-dir",
@@ -377,6 +390,9 @@ def build_merge_lora_command(
         "--dtype",
         dtype,
     ]
+    if streaming:
+        cmd.append("--streaming")
+    return cmd
 
 
 def build_private_hub_push_command(

@@ -64,6 +64,8 @@ def build_merge_command(
         raise FileNotFoundError(f"Halo merge script not found: {merge_script}")
     if dtype not in _VALID_DTYPES:
         raise ValueError(f"Unsupported dtype {dtype!r}; choose from {_VALID_DTYPES}")
+    if streaming and (device_map or fp32_norms):
+        raise ValueError("--streaming cannot be combined with --device-map or --fp32-norms")
 
     cmd = [
         python_executable,
