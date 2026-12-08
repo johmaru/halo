@@ -51,6 +51,7 @@ from urllib.parse import urlparse
 
 HALO_HOPPER_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 HALO_BLACKWELL_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
+HALO_VLLM_IMAGE = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 
 FLAVOR_SPECS: dict[str, tuple[str, int]] = {
     "h200": (HALO_HOPPER_IMAGE, 1),
@@ -77,6 +78,23 @@ DEFAULT_BRANCH = "work"
 DEFAULT_HUB_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 DEFAULT_HUB_TRAIN_CONFIG = "sft"
 DEFAULT_MERGED_NAME = "sft-gemma4-e4b-merged"
+DEFAULT_SFT_MODEL = "johmaru/gemma4-e4b-decompile-sft-merged"
+DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
+DEFAULT_EVAL_DATASET_REPO = "johmaru/gemma-decompile-eval"
+DEFAULT_EVAL_RUN_ID = "sft-e4b-holdout"
+DEFAULT_ROLLOUT_RUN_ID = "sft-e4b-student"
+DEFAULT_ROLLOUT_TASKS_CONFIG = "env_grpo"
+DEFAULT_VLLM_SERVED_SFT_NAME = "gemma-4-e4b-sft-merged"
+DEFAULT_VLLM_SERVED_BASE_NAME = "gemma-4-e4b-base"
+DEFAULT_VLLM_MAX_MODEL_LEN = 24576
+DEFAULT_VLLM_MAX_TOKENS = 8192
+DEFAULT_VLLM_CONCURRENCY = 32
+DEFAULT_VLLM_GPU_MEM_UTIL = 0.90
+DEFAULT_VLLM_PORT = 8000
+THINKING_TOGGLE_TEMPLATE = (
+    f"{REMOTE_PROJECT_DIR}/configs/halo/templates/gemma4-text-thinking-toggle.jinja"
+)
+VLLM_IMAGE_BASE_PYTHONPATH = "/opt/vllm_patches:/opt/nccl_compat"
 HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
     ".tmp*",
     "*/.tmp*",
@@ -85,7 +103,13 @@ HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
     "*/.fuse_hidden*",
 )
 
-VALID_MODES: tuple[str, ...] = ("smoke_sft", "train_sft_e4b")
+VLLM_MODES: frozenset[str] = frozenset({"eval_holdout", "collect_student_rollouts"})
+VALID_MODES: tuple[str, ...] = (
+    "smoke_sft",
+    "train_sft_e4b",
+    "eval_holdout",
+    "collect_student_rollouts",
+)
 VALID_VARIANTS: tuple[str, ...] = ("lora", "full")
 VALID_MERGE_DTYPES: tuple[str, ...] = ("bfloat16", "float16", "float32")
 VALID_REPORT_TO: frozenset[str] = frozenset({"none", "wandb", "tensorboard", "clearml", "all"})
@@ -98,6 +122,8 @@ SFT_CONFIGS: dict[str, str] = {
 DEFAULT_TIMEOUTS: dict[str, str] = {
     "smoke_sft": "30m",
     "train_sft_e4b": "4h",
+    "eval_holdout": "1h",
+    "collect_student_rollouts": "2h",
 }
 
 DEFAULT_CONTAINER_ENV: dict[str, str] = {
@@ -112,9 +138,21 @@ DEFAULT_CONTAINER_ENV: dict[str, str] = {
     "PYTHONPATH": f"{REMOTE_HALO_COMPAT_DIR}:{REMOTE_WORKSPACE}:{REMOTE_PROJECT_DIR}/src",
 }
 
+VLLM_CONTAINER_ENV: dict[str, str] = {
+    "HF_HOME": f"{BUCKET_MOUNT}/hf",
+    "HF_DATASETS_CACHE": "/tmp/hf_datasets",
+    "TMPDIR": "/tmp",
+    "HALO_IN_CONTAINER": "1",
+    "PYTHONPATH": (
+        f"{VLLM_IMAGE_BASE_PYTHONPATH}:{REMOTE_PROJECT_DIR}:"
+        f"{REMOTE_PROJECT_DIR}/src:{REMOTE_WORKSPACE}"
+    ),
+}
+
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _HUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 _TIMEOUT_RE = re.compile(r"^[1-9][0-9]*[smhd]$")
 _FORBIDDEN_OVERRIDE_KEYS: frozenset[str] = frozenset(
     {
@@ -193,6 +231,17 @@ def validate_safe_name(name: str, *, label: str) -> str:
     return name
 
 
+def validate_model_source(model: str, *, label: str) -> str:
+    """Validate a Hub model repo ID ('<owner>/<name>') or clean absolute container path."""
+    if _HUB_REPO_RE.fullmatch(model):
+        return model
+    if _SAFE_ABS_PATH_RE.fullmatch(model) and ".." not in model.split("/"):
+        return model
+    raise ValueError(
+        f"Invalid {label} {model!r}; expected '<owner>/<name>' or an absolute container path"
+    )
+
+
 def validate_timeout(timeout: str) -> str:
     """Validate an HF Jobs timeout duration such as ``30m`` or ``4h``."""
     if not _TIMEOUT_RE.fullmatch(timeout):
@@ -236,6 +285,7 @@ def build_git_sync_commands(
     *,
     repo_url: str = DEFAULT_REPO_URL,
     branch: str = DEFAULT_BRANCH,
+    python_bin: str = "python",
 ) -> list[str]:
     """Build shell lines to sparsely clone ``projects/gemma_decompile`` into ``/workspace``.
 
@@ -246,6 +296,8 @@ def build_git_sync_commands(
     """
     validate_repo_url(repo_url)
     validate_branch(branch)
+    if python_bin not in ("python", "python3"):
+        raise ValueError(f"Unsupported python_bin {python_bin!r}; expected 'python' or 'python3'")
     url_json = json.dumps(repo_url)
     branch_json = json.dumps(branch)
     proj_json = json.dumps(LOCAL_PROJECT_DIR)
@@ -271,7 +323,7 @@ def build_git_sync_commands(
         "shutil.rmtree(tmp, ignore_errors=True)"
     )
     return [
-        shlex.join(["python", "-c", code]),
+        shlex.join([python_bin, "-c", code]),
         f"cd {shlex.quote(REMOTE_WORKSPACE)}",
     ]
 
@@ -425,6 +477,513 @@ def build_private_hub_push_command(
     return ["python", "-c", code, folder_path]
 
 
+def build_vllm_bootstrap_commands() -> list[str]:
+    """Install tools absent from ``halo:vllm-0.32.0-1.3.0`` (``clang``, ``git``, ``datasets``)."""
+    return [
+        "export DEBIAN_FRONTEND=noninteractive",
+        "apt-get update && apt-get install -y --no-install-recommends clang libc6-dev git",
+        'python3 -m pip install --no-cache-dir "datasets>=3.0"',
+    ]
+
+
+def build_vllm_trap_lines() -> list[str]:
+    """Build POSIX bash cleanup helper and ``EXIT`` trap for stopping a background vLLM server."""
+    return [
+        'VLLM_PID=""',
+        "stop_vllm() {",
+        '  if [ -n "${VLLM_PID}" ]; then',
+        '    kill "${VLLM_PID}" 2>/dev/null || true',
+        "    for _ in $(seq 1 30); do",
+        '      if ! kill -0 "${VLLM_PID}" 2>/dev/null; then',
+        "        break",
+        "      fi",
+        "      sleep 1",
+        "    done",
+        '    if kill -0 "${VLLM_PID}" 2>/dev/null; then',
+        '      kill -9 "${VLLM_PID}" 2>/dev/null || true',
+        "    fi",
+        '    wait "${VLLM_PID}" 2>/dev/null || true',
+        '    VLLM_PID=""',
+        "    sleep 5",
+        "  fi",
+        "}",
+        "trap stop_vllm EXIT",
+    ]
+
+
+def build_vllm_serve_command(
+    *,
+    model: str,
+    served_model_name: str,
+    port: int = DEFAULT_VLLM_PORT,
+    max_model_len: int = DEFAULT_VLLM_MAX_MODEL_LEN,
+    gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEM_UTIL,
+    chat_template: str = THINKING_TOGGLE_TEMPLATE,
+    dtype: str = "bfloat16",
+    tensor_parallel_size: int = 1,
+) -> list[str]:
+    """Build a ``vllm serve`` command configured for Thinking-OFF Gemma-4 E4B serving."""
+    validate_model_source(model, label="model")
+    validate_safe_name(served_model_name, label="served_model_name")
+    if port < 1 or port > 65535:
+        raise ValueError(f"port must be in 1..65535, got {port}")
+    if max_model_len < 1024:
+        raise ValueError(f"max_model_len must be >= 1024, got {max_model_len}")
+    if not (0.1 <= gpu_memory_utilization <= 0.98):
+        raise ValueError(
+            f"gpu_memory_utilization must be in [0.1, 0.98], got {gpu_memory_utilization}"
+        )
+    if dtype not in VALID_MERGE_DTYPES:
+        raise ValueError(f"Unsupported dtype {dtype!r}; expected one of {VALID_MERGE_DTYPES}")
+    if tensor_parallel_size < 1:
+        raise ValueError(f"tensor_parallel_size must be >= 1, got {tensor_parallel_size}")
+
+    cmd = [
+        "vllm",
+        "serve",
+        model,
+        "--served-model-name",
+        served_model_name,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--dtype",
+        dtype,
+        "--chat-template",
+        chat_template,
+        "--max-model-len",
+        str(max_model_len),
+        "--gpu-memory-utilization",
+        f"{gpu_memory_utilization:.2f}",
+        "--enable-prefix-caching",
+    ]
+    if tensor_parallel_size > 1:
+        cmd.extend(["--tensor-parallel-size", str(tensor_parallel_size)])
+    return cmd
+
+
+def build_vllm_start_and_wait_lines(
+    *,
+    serve_cmd: Sequence[str],
+    log_path: str,
+    port: int = DEFAULT_VLLM_PORT,
+    timeout_s: int = 600,
+    poll_interval_s: int = 3,
+    python_bin: str = "python3",
+) -> list[str]:
+    """Launch ``vllm serve`` in the background and poll ``/v1/models`` until healthy or fail fast."""
+    if timeout_s < 1:
+        raise ValueError(f"timeout_s must be >= 1, got {timeout_s}")
+    if poll_interval_s < 1:
+        raise ValueError(f"poll_interval_s must be >= 1, got {poll_interval_s}")
+    max_iters = max(1, (timeout_s + poll_interval_s - 1) // poll_interval_s)
+    models_url = f"http://127.0.0.1:{port}/v1/models"
+    probe_code = (
+        f"import urllib.request; "
+        f"r = urllib.request.urlopen({json.dumps(models_url)}, timeout=3); "
+        f"assert r.status == 200"
+    )
+    probe_cmd = shlex.join([python_bin, "-c", probe_code])
+    quoted_log = shlex.quote(log_path)
+    return [
+        f"{shlex.join(serve_cmd)} > {quoted_log} 2>&1 &",
+        "VLLM_PID=$!",
+        "VLLM_READY=0",
+        f"for _ in $(seq 1 {max_iters}); do",
+        '  if ! kill -0 "${VLLM_PID}" 2>/dev/null; then',
+        f'    echo "vLLM exited prematurely (log: {log_path})" >&2',
+        f"    tail -n 120 {quoted_log} >&2 || true",
+        "    exit 1",
+        "  fi",
+        f"  if {probe_cmd} 2>/dev/null; then",
+        "    VLLM_READY=1",
+        "    break",
+        "  fi",
+        f"  sleep {poll_interval_s}",
+        "done",
+        'if [ "${VLLM_READY}" != "1" ]; then',
+        f'  echo "vLLM did not become ready within {timeout_s}s (log: {log_path})" >&2',
+        f"  tail -n 120 {quoted_log} >&2 || true",
+        "  exit 1",
+        "fi",
+    ]
+
+
+def build_eval_baseline_command(
+    *,
+    dataset: str,
+    model_name: str,
+    output_json: str,
+    output_md: str,
+    output_predictions: str,
+    base_url: str = f"http://127.0.0.1:{DEFAULT_VLLM_PORT}/v1",
+    temperature: float = 0.0,
+    max_tokens: int = DEFAULT_VLLM_MAX_TOKENS,
+    concurrency: int = DEFAULT_VLLM_CONCURRENCY,
+    timeout_s: float = 300.0,
+    limit: int | None = None,
+    resume: bool = True,
+    python_bin: str = "python3",
+) -> list[str]:
+    """Build the in-container ``scripts.eval_baseline.evaluate`` module command."""
+    if temperature < 0.0:
+        raise ValueError(f"temperature must be >= 0.0, got {temperature}")
+    if max_tokens < 1:
+        raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency}")
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be >= 1, got {limit}")
+
+    cmd = [
+        python_bin,
+        "-m",
+        "scripts.eval_baseline.evaluate",
+        "--dataset",
+        dataset,
+        "--mode",
+        "openai_api",
+        "--base-url",
+        base_url,
+        "--model",
+        model_name,
+        "--temperature",
+        str(temperature),
+        "--max-tokens",
+        str(max_tokens),
+        "--concurrency",
+        str(concurrency),
+        "--timeout",
+        str(timeout_s),
+        "--output-json",
+        output_json,
+        "--output-md",
+        output_md,
+        "--output-predictions",
+        output_predictions,
+    ]
+    if resume:
+        cmd.append("--resume")
+    if limit is not None:
+        cmd.extend(["--limit", str(limit)])
+    return cmd
+
+
+def build_eval_summary_command(
+    *,
+    run_dir: str,
+    model_tags: Sequence[str],
+    suites: Sequence[str] = ("standard", "hard"),
+    python_bin: str = "python3",
+) -> list[str]:
+    """Build an in-container command printing a delimited JSON summary + SFT-vs-Base deltas."""
+    run_dir_json = json.dumps(run_dir)
+    tags_json = json.dumps(list(model_tags))
+    suites_json = json.dumps(list(suites))
+    code = "\n".join(
+        [
+            "import json",
+            "from pathlib import Path",
+            f"run_dir = Path({run_dir_json})",
+            f"tags = {tags_json}",
+            f"suites = {suites_json}",
+            "metric_keys = (",
+            '    "compile_rate",',
+            '    "zero_warning_rate",',
+            '    "ghidra_clean_rate",',
+            '    "compiled_and_clean_rate",',
+            '    "pass_rate",',
+            '    "mean_reward",',
+            '    "truncation_rate",',
+            '    "format_error_rate",',
+            ")",
+            'summary = {"run_dir": str(run_dir), "models": {}, "deltas": {}}',
+            "for tag in tags:",
+            '    summary["models"][tag] = {}',
+            "    for suite in suites:",
+            '        p = run_dir / tag / f"{suite}_report.json"',
+            "        if not p.is_file():",
+            "            continue",
+            '        rep = json.loads(p.read_text(encoding="utf-8"))',
+            '        summary["models"][tag][suite] = {',
+            '            "overall": rep.get("overall", {}),',
+            '            "by_opt_level": rep.get("by_opt_level", {}),',
+            '            "status_counts": rep.get("status_counts", {}),',
+            '            "finish_reason_counts": rep.get("finish_reason_counts", {}),',
+            '            "api_errors": rep.get("api_errors", 0),',
+            "        }",
+            'if "sft" in summary["models"] and "base" in summary["models"]:',
+            "    deltas = {}",
+            "    for suite in suites:",
+            '        sft_s = summary["models"]["sft"].get(suite)',
+            '        base_s = summary["models"]["base"].get(suite)',
+            "        if not (sft_s and base_s):",
+            "            continue",
+            "        ov_delta = {}",
+            "        for k in metric_keys:",
+            '            sv = sft_s["overall"].get(k)',
+            '            bv = base_s["overall"].get(k)',
+            "            if isinstance(sv, (int, float)) and isinstance(bv, (int, float)):",
+            "                ov_delta[k] = round(sv - bv, 6)",
+            "        opt_delta = {}",
+            '        for opt in sorted(set(sft_s["by_opt_level"]) & set(base_s["by_opt_level"])):',
+            "            opt_delta[opt] = {}",
+            "            for k in metric_keys:",
+            '                sv = sft_s["by_opt_level"][opt].get(k)',
+            '                bv = base_s["by_opt_level"][opt].get(k)',
+            "                if isinstance(sv, (int, float)) and isinstance(bv, (int, float)):",
+            "                    opt_delta[opt][k] = round(sv - bv, 6)",
+            '        deltas[suite] = {"overall": ov_delta, "by_opt_level": opt_delta}',
+            '    summary["deltas"]["sft_minus_base"] = deltas',
+            "rendered = json.dumps(summary, indent=2, sort_keys=True)",
+            '(run_dir / "summary.json").write_text(rendered + "\\n", encoding="utf-8")',
+            'print("=== HOLDOUT_EVAL_SUMMARY_START ===", flush=True)',
+            "print(rendered, flush=True)",
+            'print("=== HOLDOUT_EVAL_SUMMARY_END ===", flush=True)',
+        ]
+    )
+    return [python_bin, "-c", code]
+
+
+def build_materialize_tasks_command(
+    *,
+    hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
+    hub_dataset_config: str = DEFAULT_ROLLOUT_TASKS_CONFIG,
+    dest_path: str = "/tmp/decompile_tasks_env_grpo.jsonl",
+    python_bin: str = "python3",
+) -> list[str]:
+    """Build an in-container command materializing all splits of a Hub task config to JSONL."""
+    validate_hub_repo_id(hub_dataset, label="hub_dataset")
+    validate_safe_name(hub_dataset_config, label="hub_dataset_config")
+    ds_json = json.dumps(hub_dataset)
+    cfg_json = json.dumps(hub_dataset_config)
+    dest_json = json.dumps(dest_path)
+    code = "\n".join(
+        [
+            "import json",
+            "from pathlib import Path",
+            "from datasets import load_dataset",
+            f"ds_dict = load_dataset({ds_json}, {cfg_json})",
+            f"dest = Path({dest_json})",
+            "dest.parent.mkdir(parents=True, exist_ok=True)",
+            "count = 0",
+            "splits = sorted(ds_dict.keys())",
+            'with dest.open("w", encoding="utf-8") as fh:',
+            "    for split_name in splits:",
+            "        for row in ds_dict[split_name]:",
+            '            fh.write(json.dumps(dict(row)) + "\\n")',
+            "            count += 1",
+            'assert count > 0, f"Materialized 0 tasks from {splits}"',
+            'print(f"Materialized {count} tasks from splits {splits} -> {dest}", flush=True)',
+        ]
+    )
+    return [python_bin, "-c", code]
+
+
+def build_student_rollouts_command(
+    *,
+    tasks_path: str,
+    output_path: str,
+    model_name: str,
+    base_url: str = f"http://127.0.0.1:{DEFAULT_VLLM_PORT}/v1",
+    n_samples: int = 6,
+    temperature: float = 1.0,
+    max_tokens: int = DEFAULT_VLLM_MAX_TOKENS,
+    concurrency: int = DEFAULT_VLLM_CONCURRENCY,
+    limit: int | None = None,
+    resume: bool = True,
+    python_bin: str = "python3",
+) -> list[str]:
+    """Build the in-container ``scripts.train_prep.generate_rollouts --mode student`` command."""
+    if n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}")
+    if temperature < 0.0:
+        raise ValueError(f"temperature must be >= 0.0, got {temperature}")
+    if max_tokens < 1:
+        raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
+    if concurrency < 1:
+        raise ValueError(f"concurrency must be >= 1, got {concurrency}")
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be >= 1, got {limit}")
+
+    cmd = [
+        python_bin,
+        "-m",
+        "scripts.train_prep.generate_rollouts",
+        "--mode",
+        "student",
+        "--tasks",
+        tasks_path,
+        "--student-base-url",
+        base_url,
+        "--student-model",
+        model_name,
+        "--student-n-samples",
+        str(n_samples),
+        "--student-temperature",
+        str(temperature),
+        "--student-max-tokens",
+        str(max_tokens),
+        "--student-output",
+        output_path,
+        "--concurrency",
+        str(concurrency),
+    ]
+    if resume:
+        cmd.append("--resume")
+    if limit is not None:
+        cmd.extend(["--limit", str(limit)])
+    return cmd
+
+
+def _build_vllm_container_script(
+    *,
+    mode: str,
+    nproc: int,
+    repo_url: str,
+    branch: str,
+    sft_model: str,
+    base_model: str,
+    include_base: bool,
+    eval_dataset: str,
+    model: str,
+    served_model_name: str,
+    run_id: str | None,
+    hub_dataset: str,
+    hub_dataset_config: str | None,
+    n_samples: int,
+    max_model_len: int,
+    max_tokens: int,
+    temperature: float | None,
+    concurrency: int,
+    gpu_memory_utilization: float,
+    limit: int | None,
+) -> str:
+    """Build the POSIX bash script for vLLM-backed ``eval_holdout`` and ``collect_student_rollouts`` jobs."""
+    if max_tokens >= max_model_len:
+        raise ValueError(
+            f"max_tokens ({max_tokens}) must be smaller than max_model_len ({max_model_len})"
+        )
+
+    if mode == "eval_holdout":
+        resolved_run_id = validate_safe_name(run_id or DEFAULT_EVAL_RUN_ID, label="run_id")
+        validate_model_source(sft_model, label="sft_model")
+        if include_base:
+            validate_model_source(base_model, label="base_model")
+        validate_hub_repo_id(eval_dataset, label="eval_dataset")
+        resolved_temp = 0.0 if temperature is None else temperature
+
+        run_dir = f"{BUCKET_MOUNT}/eval_holdout/{resolved_run_id}"
+        models: list[tuple[str, str, str]] = [
+            ("sft", sft_model, DEFAULT_VLLM_SERVED_SFT_NAME),
+        ]
+        if include_base:
+            models.append(("base", base_model, DEFAULT_VLLM_SERVED_BASE_NAME))
+
+        lines: list[str] = [
+            f"mkdir -p {BUCKET_MOUNT}/hf {shlex.quote(run_dir)} /tmp/hf_datasets",
+            *build_vllm_bootstrap_commands(),
+            *build_git_sync_commands(repo_url=repo_url, branch=branch, python_bin="python3"),
+            f"cd {shlex.quote(REMOTE_PROJECT_DIR)}",
+            *build_vllm_trap_lines(),
+        ]
+        for tag, model_src, served_name in models:
+            model_out_dir = f"{run_dir}/{tag}"
+            lines.append(f"mkdir -p {shlex.quote(model_out_dir)}")
+            serve_cmd = build_vllm_serve_command(
+                model=model_src,
+                served_model_name=served_name,
+                port=DEFAULT_VLLM_PORT,
+                max_model_len=max_model_len,
+                gpu_memory_utilization=gpu_memory_utilization,
+                tensor_parallel_size=nproc,
+            )
+            lines.extend(
+                build_vllm_start_and_wait_lines(
+                    serve_cmd=serve_cmd,
+                    log_path=f"/tmp/vllm_{tag}.log",
+                    port=DEFAULT_VLLM_PORT,
+                    timeout_s=600,
+                )
+            )
+            for suite in ("standard", "hard"):
+                eval_cmd = build_eval_baseline_command(
+                    dataset=f"{eval_dataset}:{suite}",
+                    model_name=served_name,
+                    output_json=f"{model_out_dir}/{suite}_report.json",
+                    output_md=f"{model_out_dir}/{suite}_report.md",
+                    output_predictions=f"{model_out_dir}/{suite}_predictions.jsonl",
+                    temperature=resolved_temp,
+                    max_tokens=max_tokens,
+                    concurrency=concurrency,
+                    limit=limit,
+                    resume=True,
+                )
+                lines.append(shlex.join(eval_cmd))
+            lines.append("stop_vllm")
+
+        summary_cmd = build_eval_summary_command(
+            run_dir=run_dir,
+            model_tags=[tag for tag, _, _ in models],
+            suites=("standard", "hard"),
+        )
+        lines.append(shlex.join(summary_cmd))
+        return "\n".join(lines)
+
+    resolved_run_id = validate_safe_name(run_id or DEFAULT_ROLLOUT_RUN_ID, label="run_id")
+    validate_model_source(model, label="model")
+    validate_safe_name(served_model_name, label="served_model_name")
+    resolved_cfg = hub_dataset_config or DEFAULT_ROLLOUT_TASKS_CONFIG
+    resolved_temp = 1.0 if temperature is None else temperature
+
+    rollout_dir = f"{BUCKET_MOUNT}/rollouts/{resolved_run_id}"
+    tasks_path = "/tmp/decompile_tasks_env_grpo.jsonl"
+    output_path = f"{rollout_dir}/rollouts_student.jsonl"
+
+    serve_cmd = build_vllm_serve_command(
+        model=model,
+        served_model_name=served_model_name,
+        port=DEFAULT_VLLM_PORT,
+        max_model_len=max_model_len,
+        gpu_memory_utilization=gpu_memory_utilization,
+        tensor_parallel_size=nproc,
+    )
+    materialize_cmd = build_materialize_tasks_command(
+        hub_dataset=hub_dataset,
+        hub_dataset_config=resolved_cfg,
+        dest_path=tasks_path,
+    )
+    rollout_cmd = build_student_rollouts_command(
+        tasks_path=tasks_path,
+        output_path=output_path,
+        model_name=served_model_name,
+        n_samples=n_samples,
+        temperature=resolved_temp,
+        max_tokens=max_tokens,
+        concurrency=concurrency,
+        limit=limit,
+        resume=True,
+    )
+    lines = [
+        f"mkdir -p {BUCKET_MOUNT}/hf {shlex.quote(rollout_dir)} /tmp/hf_datasets",
+        *build_vllm_bootstrap_commands(),
+        *build_git_sync_commands(repo_url=repo_url, branch=branch, python_bin="python3"),
+        f"cd {shlex.quote(REMOTE_PROJECT_DIR)}",
+        *build_vllm_trap_lines(),
+        shlex.join(materialize_cmd),
+        *build_vllm_start_and_wait_lines(
+            serve_cmd=serve_cmd,
+            log_path="/tmp/vllm_student.log",
+            port=DEFAULT_VLLM_PORT,
+            timeout_s=600,
+        ),
+        shlex.join(rollout_cmd),
+        "stop_vllm",
+    ]
+    return "\n".join(lines)
+
+
 def build_container_script(
     *,
     mode: str,
@@ -442,14 +1001,55 @@ def build_container_script(
     push_to_hub: bool = False,
     hub_model_id: str | None = None,
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
-    hub_dataset_config: str = DEFAULT_HUB_TRAIN_CONFIG,
+    hub_dataset_config: str | None = None,
     extra_overrides: Sequence[str] = (),
+    sft_model: str = DEFAULT_SFT_MODEL,
+    base_model: str = DEFAULT_BASE_MODEL,
+    include_base: bool = True,
+    eval_dataset: str = DEFAULT_EVAL_DATASET_REPO,
+    model: str = DEFAULT_SFT_MODEL,
+    served_model_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
+    run_id: str | None = None,
+    n_samples: int = 6,
+    max_model_len: int = DEFAULT_VLLM_MAX_MODEL_LEN,
+    max_tokens: int = DEFAULT_VLLM_MAX_TOKENS,
+    temperature: float | None = None,
+    concurrency: int = DEFAULT_VLLM_CONCURRENCY,
+    gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEM_UTIL,
+    limit: int | None = None,
 ) -> str:
     """Build the POSIX bash script executed inside the HF Jobs Halo container."""
     validate_mode(mode)
-    validate_variant(variant)
     _, nproc = resolve_flavor_spec(flavor)
+    if mode in VLLM_MODES:
+        if push_to_hub or hub_model_id:
+            raise ValueError(f"{mode} does not support pushing checkpoints to Hugging Face Hub")
+        return _build_vllm_container_script(
+            mode=mode,
+            nproc=nproc,
+            repo_url=repo_url,
+            branch=branch,
+            sft_model=sft_model,
+            base_model=base_model,
+            include_base=include_base,
+            eval_dataset=eval_dataset,
+            model=model,
+            served_model_name=served_model_name,
+            run_id=run_id,
+            hub_dataset=hub_dataset,
+            hub_dataset_config=hub_dataset_config,
+            n_samples=n_samples,
+            max_model_len=max_model_len,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            concurrency=concurrency,
+            gpu_memory_utilization=gpu_memory_utilization,
+            limit=limit,
+        )
+
+    validate_variant(variant)
     clean_report_to = validate_report_to(report_to)
+    resolved_hub_config = hub_dataset_config or DEFAULT_HUB_TRAIN_CONFIG
     if mode == "smoke_sft" and (push_to_hub or hub_model_id):
         raise ValueError("smoke_sft does not support pushing checkpoints to Hugging Face Hub")
     if push_to_hub and not hub_model_id:
@@ -480,7 +1080,7 @@ def build_container_script(
             shlex.join(
                 build_hub_dataset_check_command(
                     hub_dataset=hub_dataset,
-                    hub_dataset_config=hub_dataset_config,
+                    hub_dataset_config=resolved_hub_config,
                 )
             )
         )
@@ -559,24 +1159,53 @@ def build_hf_job_command(
     push_to_hub: bool = False,
     hub_model_id: str | None = None,
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
-    hub_dataset_config: str = DEFAULT_HUB_TRAIN_CONFIG,
+    hub_dataset_config: str | None = None,
     extra_overrides: Sequence[str] = (),
+    sft_model: str = DEFAULT_SFT_MODEL,
+    base_model: str = DEFAULT_BASE_MODEL,
+    include_base: bool = True,
+    eval_dataset: str = DEFAULT_EVAL_DATASET_REPO,
+    model: str = DEFAULT_SFT_MODEL,
+    served_model_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
+    run_id: str | None = None,
+    n_samples: int = 6,
+    max_model_len: int = DEFAULT_VLLM_MAX_MODEL_LEN,
+    max_tokens: int = DEFAULT_VLLM_MAX_TOKENS,
+    temperature: float | None = None,
+    concurrency: int = DEFAULT_VLLM_CONCURRENCY,
+    gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEM_UTIL,
+    limit: int | None = None,
     detach: bool = True,
     ssh: bool = False,
     hf_cli: str = "hf",
 ) -> list[str]:
     """Build the full ``hf jobs run`` argv list for launching an E4B job on Hugging Face Jobs."""
     validate_mode(mode)
-    validate_variant(variant)
-    image, _ = resolve_flavor_spec(flavor)
+    train_image, _ = resolve_flavor_spec(flavor)
     validate_hub_repo_id(bucket, label="bucket")
-    clean_report_to = validate_report_to(report_to)
     resolved_timeout = validate_timeout(timeout or DEFAULT_TIMEOUTS[mode])
-    resolved_job_name = job_name or (
-        f"halo-e4b-smoke-{variant}-{flavor}"
-        if mode == "smoke_sft"
-        else f"halo-e4b-sft-{variant}-{flavor}"
-    )
+
+    if mode in VLLM_MODES:
+        image = HALO_VLLM_IMAGE
+        container_env = VLLM_CONTAINER_ENV
+        clean_report_to = "none"
+        default_name = (
+            f"halo-e4b-eval-{flavor}"
+            if mode == "eval_holdout"
+            else f"halo-e4b-rollouts-{flavor}"
+        )
+    else:
+        validate_variant(variant)
+        image = train_image
+        container_env = DEFAULT_CONTAINER_ENV
+        clean_report_to = validate_report_to(report_to)
+        default_name = (
+            f"halo-e4b-smoke-{variant}-{flavor}"
+            if mode == "smoke_sft"
+            else f"halo-e4b-sft-{variant}-{flavor}"
+        )
+
+    resolved_job_name = job_name or default_name
     validate_safe_name(resolved_job_name, label="job_name")
 
     script = build_container_script(
@@ -597,6 +1226,20 @@ def build_hf_job_command(
         hub_dataset=hub_dataset,
         hub_dataset_config=hub_dataset_config,
         extra_overrides=extra_overrides,
+        sft_model=sft_model,
+        base_model=base_model,
+        include_base=include_base,
+        eval_dataset=eval_dataset,
+        model=model,
+        served_model_name=served_model_name,
+        run_id=run_id,
+        n_samples=n_samples,
+        max_model_len=max_model_len,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        concurrency=concurrency,
+        gpu_memory_utilization=gpu_memory_utilization,
+        limit=limit,
     )
 
     cmd: list[str] = [hf_cli, "jobs", "run"]
@@ -621,7 +1264,7 @@ def build_hf_job_command(
     if "wandb" in clean_report_to.split(","):
         cmd.extend(["--secrets", "WANDB_API_KEY"])
 
-    for key, value in DEFAULT_CONTAINER_ENV.items():
+    for key, value in container_env.items():
         cmd.extend(["-e", f"{key}={value}"])
 
     cmd.extend(
@@ -664,14 +1307,8 @@ def run_hf_job(
     return int(proc.returncode)
 
 
-def _add_shared_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register CLI arguments shared across ``smoke_sft`` and ``train_sft_e4b``."""
-    parser.add_argument(
-        "--variant",
-        choices=VALID_VARIANTS,
-        default="lora",
-        help="E4B SFT recipe variant (default: lora).",
-    )
+def _add_common_job_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register HF Jobs arguments shared across all subcommands."""
     parser.add_argument(
         "--flavor",
         choices=tuple(FLAVOR_SPECS),
@@ -701,28 +1338,15 @@ def _add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--timeout",
         default=None,
-        help="HF Jobs timeout duration (defaults: 30m for smoke_sft, 4h for train_sft_e4b).",
+        help=(
+            "HF Jobs timeout duration "
+            "(defaults: 30m smoke_sft, 4h train_sft_e4b, 1h eval_holdout, 2h collect_student_rollouts)."
+        ),
     )
     parser.add_argument(
         "--job-name",
         default=None,
-        help="Optional HF Jobs display name (default: auto-generated from mode/variant/flavor).",
-    )
-    parser.add_argument(
-        "--output-name",
-        default=None,
-        help=f"Checkpoint directory name under {BUCKET_MOUNT}/checkpoints/.",
-    )
-    parser.add_argument(
-        "--report-to",
-        default="none",
-        help="Halo logging backend (default: none; adds '--secrets WANDB_API_KEY' if wandb enabled).",
-    )
-    parser.add_argument(
-        "--extra-override",
-        action="append",
-        default=[],
-        help="Extra Halo '--key=value' override (repeatable, e.g. --extra-override=--dataloader_num_workers=0).",
+        help="Optional HF Jobs display name (default: auto-generated from mode and flavor).",
     )
     parser.add_argument(
         "--no-detach",
@@ -741,13 +1365,86 @@ def _add_shared_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_shared_arguments(parser: argparse.ArgumentParser) -> None:
+    """Register CLI arguments shared across ``smoke_sft`` and ``train_sft_e4b``."""
+    _add_common_job_arguments(parser)
+    parser.add_argument(
+        "--variant",
+        choices=VALID_VARIANTS,
+        default="lora",
+        help="E4B SFT recipe variant (default: lora).",
+    )
+    parser.add_argument(
+        "--output-name",
+        default=None,
+        help=f"Checkpoint directory name under {BUCKET_MOUNT}/checkpoints/.",
+    )
+    parser.add_argument(
+        "--report-to",
+        default="none",
+        help="Halo logging backend (default: none; adds '--secrets WANDB_API_KEY' if wandb enabled).",
+    )
+    parser.add_argument(
+        "--extra-override",
+        action="append",
+        default=[],
+        help="Extra Halo '--key=value' override (repeatable, e.g. --extra-override=--dataloader_num_workers=0).",
+    )
+
+
+def _add_vllm_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    default_temperature: float,
+) -> None:
+    """Register vLLM serving and client arguments shared by ``eval_holdout`` and ``collect_student_rollouts``."""
+    _add_common_job_arguments(parser)
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=DEFAULT_VLLM_MAX_MODEL_LEN,
+        help=f"vLLM --max-model-len context length (default: {DEFAULT_VLLM_MAX_MODEL_LEN}).",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_VLLM_MAX_TOKENS,
+        help=f"Maximum generation tokens per completion (default: {DEFAULT_VLLM_MAX_TOKENS}).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=default_temperature,
+        help=f"Sampling temperature (default: {default_temperature}).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=DEFAULT_VLLM_CONCURRENCY,
+        help=f"Concurrent OpenAI API requests against local vLLM (default: {DEFAULT_VLLM_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--gpu-memory-utilization",
+        type=float,
+        default=DEFAULT_VLLM_GPU_MEM_UTIL,
+        help=f"vLLM --gpu-memory-utilization fraction (default: {DEFAULT_VLLM_GPU_MEM_UTIL}).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional cap on tasks/rows processed (useful for quick smoke checks).",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the CLI argument parser for launching E4B jobs on Hugging Face Jobs."""
     parser = argparse.ArgumentParser(
         prog="projects/gemma_decompile/scripts/train/run_hf_job.py",
         description=(
-            "Launch Gemma-4 E4B Halo 1.3.0 SFT jobs on Hugging Face Jobs ('hf jobs run') "
-            "using prebuilt Amazon ECR images and a private HF Storage Bucket."
+            "Launch Gemma-4 E4B Halo 1.3.0 SFT, vLLM Holdout Evaluation, and Student Rollout jobs "
+            "on Hugging Face Jobs ('hf jobs run') using prebuilt Amazon ECR images and a private "
+            "HF Storage Bucket."
         ),
     )
     subparsers = parser.add_subparsers(dest="mode", required=True, metavar="MODE")
@@ -811,6 +1508,81 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target private Hub model repo '<owner>/<name>' (required with --push-to-hub).",
     )
+
+    eval_parser = subparsers.add_parser(
+        "eval_holdout",
+        help=(
+            "Serve SFT (and optionally Base) Gemma-4 E4B via local vLLM 0.32.0 on HF Jobs and "
+            "evaluate both standard (216 rows) and hard (24 rows) holdout suites."
+        ),
+    )
+    _add_vllm_arguments(eval_parser, default_temperature=0.0)
+    eval_parser.add_argument(
+        "--sft-model",
+        default=DEFAULT_SFT_MODEL,
+        help=f"Fine-tuned model Hub ID or container path (default: {DEFAULT_SFT_MODEL}).",
+    )
+    eval_parser.add_argument(
+        "--base-model",
+        default=DEFAULT_BASE_MODEL,
+        help=f"Base reference model Hub ID or container path (default: {DEFAULT_BASE_MODEL}).",
+    )
+    eval_parser.add_argument(
+        "--include-base",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also evaluate --base-model under identical vLLM settings for apples-to-apples ablation (default: True).",
+    )
+    eval_parser.add_argument(
+        "--eval-dataset",
+        default=DEFAULT_EVAL_DATASET_REPO,
+        help=f"HF Hub holdout evaluation dataset repo (default: {DEFAULT_EVAL_DATASET_REPO}).",
+    )
+    eval_parser.add_argument(
+        "--run-id",
+        default=DEFAULT_EVAL_RUN_ID,
+        help=f"Output subdirectory under {BUCKET_MOUNT}/eval_holdout/ (default: {DEFAULT_EVAL_RUN_ID}).",
+    )
+
+    rollout_parser = subparsers.add_parser(
+        "collect_student_rollouts",
+        help=(
+            "Materialize env_grpo tasks, serve Gemma-4 E4B via local vLLM 0.32.0 on HF Jobs, "
+            "and collect K=6 verified Student rollouts into the Storage Bucket."
+        ),
+    )
+    _add_vllm_arguments(rollout_parser, default_temperature=1.0)
+    rollout_parser.add_argument(
+        "--model",
+        default=DEFAULT_SFT_MODEL,
+        help=f"Student model Hub ID or container path to serve via vLLM (default: {DEFAULT_SFT_MODEL}).",
+    )
+    rollout_parser.add_argument(
+        "--served-model-name",
+        default=DEFAULT_VLLM_SERVED_SFT_NAME,
+        help=f"OpenAI served model identifier for vLLM (default: {DEFAULT_VLLM_SERVED_SFT_NAME}).",
+    )
+    rollout_parser.add_argument(
+        "--run-id",
+        default=DEFAULT_ROLLOUT_RUN_ID,
+        help=f"Output subdirectory under {BUCKET_MOUNT}/rollouts/ (default: {DEFAULT_ROLLOUT_RUN_ID}).",
+    )
+    rollout_parser.add_argument(
+        "--hub-dataset",
+        default=DEFAULT_HUB_TRAIN_REPO,
+        help=f"Hub task dataset repo to materialize (default: {DEFAULT_HUB_TRAIN_REPO}).",
+    )
+    rollout_parser.add_argument(
+        "--hub-dataset-config",
+        default=DEFAULT_ROLLOUT_TASKS_CONFIG,
+        help=f"Hub task dataset config to materialize (default: {DEFAULT_ROLLOUT_TASKS_CONFIG}).",
+    )
+    rollout_parser.add_argument(
+        "--n-samples",
+        type=int,
+        default=6,
+        help="Student completions sampled per task (default: 6).",
+    )
     return parser
 
 
@@ -821,7 +1593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         cmd = build_hf_job_command(
             mode=args.mode,
-            variant=args.variant,
+            variant=getattr(args, "variant", "lora"),
             flavor=args.flavor,
             bucket=args.bucket,
             repo_url=args.repo_url,
@@ -829,18 +1601,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_github_secret=not args.no_github_secret,
             timeout=args.timeout,
             job_name=args.job_name,
-            output_name=args.output_name,
+            output_name=getattr(args, "output_name", None),
             max_steps=getattr(args, "max_steps", 3),
             merge_lora=getattr(args, "merge_lora", True),
             merged_name=getattr(args, "merged_name", DEFAULT_MERGED_NAME),
             merge_dtype=getattr(args, "merge_dtype", "bfloat16"),
-            report_to=args.report_to,
+            report_to=getattr(args, "report_to", "none"),
             overwrite_output_dir=getattr(args, "overwrite_output_dir", False),
             push_to_hub=getattr(args, "push_to_hub", False),
             hub_model_id=getattr(args, "hub_model_id", None),
             hub_dataset=getattr(args, "hub_dataset", DEFAULT_HUB_TRAIN_REPO),
-            hub_dataset_config=getattr(args, "hub_dataset_config", DEFAULT_HUB_TRAIN_CONFIG),
-            extra_overrides=args.extra_override,
+            hub_dataset_config=getattr(args, "hub_dataset_config", None),
+            extra_overrides=getattr(args, "extra_override", ()),
+            sft_model=getattr(args, "sft_model", DEFAULT_SFT_MODEL),
+            base_model=getattr(args, "base_model", DEFAULT_BASE_MODEL),
+            include_base=getattr(args, "include_base", True),
+            eval_dataset=getattr(args, "eval_dataset", DEFAULT_EVAL_DATASET_REPO),
+            model=getattr(args, "model", DEFAULT_SFT_MODEL),
+            served_model_name=getattr(args, "served_model_name", DEFAULT_VLLM_SERVED_SFT_NAME),
+            run_id=getattr(args, "run_id", None),
+            n_samples=getattr(args, "n_samples", 6),
+            max_model_len=getattr(args, "max_model_len", DEFAULT_VLLM_MAX_MODEL_LEN),
+            max_tokens=getattr(args, "max_tokens", DEFAULT_VLLM_MAX_TOKENS),
+            temperature=getattr(args, "temperature", None),
+            concurrency=getattr(args, "concurrency", DEFAULT_VLLM_CONCURRENCY),
+            gpu_memory_utilization=getattr(args, "gpu_memory_utilization", DEFAULT_VLLM_GPU_MEM_UTIL),
+            limit=getattr(args, "limit", None),
             detach=not args.no_detach,
             ssh=args.ssh,
         )

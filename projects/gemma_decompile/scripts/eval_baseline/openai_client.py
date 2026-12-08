@@ -35,11 +35,21 @@ class OpenAIChatConfig:
 
 @dataclass(frozen=True)
 class ChatCompletionOutput:
-    """Normalized model reply text and optional token usage counters."""
+    """Normalized model reply text, finish reason, and optional token usage counters."""
 
     raw_response_text: str
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    finish_reason: str | None = None
+
+
+def _normalize_finish_reason(raw: Any) -> str | None:
+    """Return a non-empty finish reason string or ``None`` when absent."""
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned:
+            return cleaned
+    return None
 
 
 def resolve_chat_completions_url(base_url: str) -> str:
@@ -82,6 +92,7 @@ def _consume_sse_chat_completion(resp: Any) -> ChatCompletionOutput:
     reasoning_parts: list[str] = []
     prompt_toks: int | None = None
     comp_toks: int | None = None
+    finish_reason: str | None = None
 
     for raw_line in resp:
         line = raw_line.decode("utf-8", errors="replace").strip()
@@ -103,7 +114,13 @@ def _consume_sse_chat_completion(resp: Any) -> ChatCompletionOutput:
         choices = event.get("choices") or []
         if not choices:
             continue
-        delta = choices[0].get("delta")
+        choice0 = choices[0]
+        if not isinstance(choice0, dict):
+            continue
+        chunk_finish_reason = _normalize_finish_reason(choice0.get("finish_reason"))
+        if chunk_finish_reason is not None:
+            finish_reason = chunk_finish_reason
+        delta = choice0.get("delta")
         if not isinstance(delta, dict):
             continue
         delta_content = delta.get("content")
@@ -125,6 +142,7 @@ def _consume_sse_chat_completion(resp: Any) -> ChatCompletionOutput:
         raw_response_text=text,
         prompt_tokens=prompt_toks,
         completion_tokens=comp_toks,
+        finish_reason=finish_reason,
     )
 
 
@@ -179,8 +197,14 @@ def call_chat_completion(
             choices = data.get("choices") or []
             if not choices:
                 raise RuntimeError(f"OpenAI response contained no choices: {raw_json[:300]}")
-            msg = choices[0].get("message") or {}
-            text = normalize_message_response(msg)
+            choice0 = choices[0]
+            msg = choice0.get("message") if isinstance(choice0, dict) else {}
+            text = normalize_message_response(msg or {})
+            finish_reason = (
+                _normalize_finish_reason(choice0.get("finish_reason"))
+                if isinstance(choice0, dict)
+                else None
+            )
             usage = data.get("usage") or {}
             p_tok = usage.get("prompt_tokens")
             c_tok = usage.get("completion_tokens")
@@ -188,6 +212,7 @@ def call_chat_completion(
                 raw_response_text=text,
                 prompt_tokens=int(p_tok) if isinstance(p_tok, int) else None,
                 completion_tokens=int(c_tok) if isinstance(c_tok, int) else None,
+                finish_reason=finish_reason,
             )
         except urllib.error.HTTPError as exc:
             last_exc = exc

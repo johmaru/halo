@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -296,6 +297,8 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
             push_to_hub=True,
             hub_model_id="johmaru/gemma4-e4b-private",
         ),
+        run_hf_job.build_hf_job_command(mode="eval_holdout"),
+        run_hf_job.build_hf_job_command(mode="collect_student_rollouts"),
     ]
     forbidden_substrings = (
         "$GITHUB_TOKEN",
@@ -323,7 +326,7 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
             assert os.path.expandvars(arg) == arg
         script = cmd[-1]
         shell_vars = set(re.findall(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", script))
-        assert shell_vars <= {"${LATEST_CKPT}"}
+        assert shell_vars <= {"${LATEST_CKPT}", "${VLLM_PID}", "${VLLM_READY}"}
 
 
 def test_private_hub_push_command_compiles_and_passes_ignore_patterns(
@@ -471,6 +474,15 @@ def test_non_dry_run_executes_subprocess_and_propagates_exit_code(
         ({"mode": "train_sft_e4b", "push_to_hub": True}, "--push-to-hub requires --hub-model-id"),
         ({"mode": "train_sft_e4b", "hub_model_id": "johmaru/m"}, "--hub-model-id requires --push-to-hub"),
         ({"mode": "train_sft_e4b", "push_to_hub": True, "hub_model_id": "badrepo"}, "Invalid hub_model_id"),
+        ({"mode": "eval_holdout", "push_to_hub": True, "hub_model_id": "johmaru/m"}, "eval_holdout does not support"),
+        ({"mode": "eval_holdout", "sft_model": "bad model; rm -rf /"}, "Invalid sft_model"),
+        ({"mode": "eval_holdout", "base_model": "relative/bad/path"}, "Invalid base_model"),
+        ({"mode": "eval_holdout", "run_id": "../escape"}, "Invalid run_id"),
+        ({"mode": "eval_holdout", "max_model_len": 8192, "max_tokens": 8192}, "must be smaller than max_model_len"),
+        ({"mode": "eval_holdout", "gpu_memory_utilization": 1.05}, "gpu_memory_utilization"),
+        ({"mode": "eval_holdout", "temperature": -0.1}, "temperature must be >= 0.0"),
+        ({"mode": "collect_student_rollouts", "n_samples": 0}, "n_samples must be >= 1"),
+        ({"mode": "collect_student_rollouts", "model": "bad;cmd"}, "Invalid model"),
     ],
 )
 def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str) -> None:
@@ -486,12 +498,248 @@ def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str
         ["smoke_sft", "--branch", "bad;branch"],
         ["train_sft_e4b", "--push-to-hub"],
         ["train_sft_e4b", "--hub-model-id", "johmaru/private-model"],
+        ["eval_holdout", "--run-id", "../bad"],
+        ["eval_holdout", "--max-model-len", "4096", "--max-tokens", "8192"],
+        ["collect_student_rollouts", "--n-samples", "0"],
     ],
 )
 def test_cli_rejects_invalid_arguments_cleanly(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exc_info:
         run_hf_job.main(argv)
     assert exc_info.value.code != 0
+
+
+def test_eval_holdout_command_construction_defaults_and_no_base() -> None:
+    cmd = run_hf_job.build_hf_job_command(mode="eval_holdout")
+
+    assert cmd[:4] == ["hf", "jobs", "run", "--detach"]
+    assert cmd[cmd.index("--flavor") + 1] == "h200"
+    assert cmd[cmd.index("--timeout") + 1] == "1h"
+    assert cmd[cmd.index("--name") + 1] == "halo-e4b-eval-h200"
+    assert cmd[cmd.index("-v") + 1] == "hf://buckets/johmaru/halo-runs:/outputs"
+    assert run_hf_job.HALO_VLLM_IMAGE in cmd
+    assert run_hf_job.HALO_HOPPER_IMAGE not in cmd
+
+    secrets = _extract_secret_names(cmd)
+    assert secrets == ["HF_TOKEN", "GITHUB_TOKEN"]
+    assert "WANDB_API_KEY" not in secrets
+
+    env_map = _extract_env_map(cmd)
+    assert env_map["HF_HOME"] == "/outputs/hf"
+    assert env_map["HF_DATASETS_CACHE"] == "/tmp/hf_datasets"
+    assert env_map["TMPDIR"] == "/tmp"
+    assert env_map["HALO_IN_CONTAINER"] == "1"
+    assert (
+        env_map["PYTHONPATH"]
+        == "/opt/vllm_patches:/opt/nccl_compat:/workspace/projects/gemma_decompile:/workspace/projects/gemma_decompile/src:/workspace"
+    )
+    assert "halo_compat" not in env_map["PYTHONPATH"]
+
+    script = cmd[-1]
+    assert "cd /workspace/projects/gemma_decompile" in script
+    assert "apt-get update && apt-get install -y --no-install-recommends clang libc6-dev git" in script
+    assert 'python3 -m pip install --no-cache-dir "datasets>=3.0"' in script
+    assert script.index("apt-get install") < script.index("sparse-checkout")
+    assert not re.search(r"(^|[\s;])python\s+-[cm]", script, flags=re.MULTILINE)
+    assert "python3 -c" in script
+    assert "trap stop_vllm EXIT" in script
+    assert 'kill -0 "${VLLM_PID}"' in script
+    assert "http://127.0.0.1:8000/v1/models" in script
+    assert "tail -n 120 /tmp/vllm_sft.log" in script
+    assert "tail -n 120 /tmp/vllm_base.log" in script
+    assert "vllm serve johmaru/gemma4-e4b-decompile-sft-merged" in script
+    assert "vllm serve google/gemma-4-E4B-it" in script
+    assert "--dtype bfloat16" in script
+    assert "--max-model-len 24576" in script
+    assert "--gpu-memory-utilization 0.90" in script
+    assert "--enable-prefix-caching" in script
+    assert (
+        "--chat-template /workspace/projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-toggle.jinja"
+        in script
+    )
+    assert "python3 -m scripts.eval_baseline.evaluate" in script
+    assert "--dataset johmaru/gemma-decompile-eval:standard" in script
+    assert "--dataset johmaru/gemma-decompile-eval:hard" in script
+    assert "--mode openai_api" in script
+    assert "--base-url http://127.0.0.1:8000/v1" in script
+    assert "--temperature 0.0" in script
+    assert "--max-tokens 8192" in script
+    assert "--concurrency 32" in script
+    assert "--resume" in script
+    assert "/outputs/eval_holdout/sft-e4b-holdout/sft/standard_report.json" in script
+    assert "/outputs/eval_holdout/sft-e4b-holdout/sft/hard_predictions.jsonl" in script
+    assert "/outputs/eval_holdout/sft-e4b-holdout/base/standard_report.json" in script
+    assert "/outputs/eval_holdout/sft-e4b-holdout/base/hard_report.md" in script
+    assert "=== HOLDOUT_EVAL_SUMMARY_START ===" in script
+    assert "=== HOLDOUT_EVAL_SUMMARY_END ===" in script
+
+    cmd_sft_only = run_hf_job.build_hf_job_command(
+        mode="eval_holdout",
+        include_base=False,
+        run_id="sft-only-check",
+        limit=10,
+    )
+    script_sft_only = cmd_sft_only[-1]
+    assert "vllm serve johmaru/gemma4-e4b-decompile-sft-merged" in script_sft_only
+    assert "google/gemma-4-E4B-it" not in script_sft_only
+    assert "/outputs/eval_holdout/sft-only-check/sft/standard_report.json" in script_sft_only
+    assert "--limit 10" in script_sft_only
+
+
+def test_collect_student_rollouts_command_construction() -> None:
+    cmd = run_hf_job.build_hf_job_command(mode="collect_student_rollouts")
+
+    assert cmd[:4] == ["hf", "jobs", "run", "--detach"]
+    assert cmd[cmd.index("--flavor") + 1] == "h200"
+    assert cmd[cmd.index("--timeout") + 1] == "2h"
+    assert cmd[cmd.index("--name") + 1] == "halo-e4b-rollouts-h200"
+    assert run_hf_job.HALO_VLLM_IMAGE in cmd
+
+    env_map = _extract_env_map(cmd)
+    assert (
+        env_map["PYTHONPATH"]
+        == "/opt/vllm_patches:/opt/nccl_compat:/workspace/projects/gemma_decompile:/workspace/projects/gemma_decompile/src:/workspace"
+    )
+    assert "halo_compat" not in env_map["PYTHONPATH"]
+
+    script = cmd[-1]
+    assert "cd /workspace/projects/gemma_decompile" in script
+    assert "apt-get update && apt-get install -y --no-install-recommends clang libc6-dev git" in script
+    assert 'python3 -m pip install --no-cache-dir "datasets>=3.0"' in script
+    assert not re.search(r"(^|[\s;])python\s+-[cm]", script, flags=re.MULTILINE)
+    assert 'load_dataset("johmaru/gemma-decompile-halo", "env_grpo")' in script
+    assert "/tmp/decompile_tasks_env_grpo.jsonl" in script
+    assert "vllm serve johmaru/gemma4-e4b-decompile-sft-merged" in script
+    assert "--max-model-len 24576" in script
+    assert "--enable-prefix-caching" in script
+    assert "tail -n 120 /tmp/vllm_student.log" in script
+    assert "python3 -m scripts.train_prep.generate_rollouts" in script
+    assert "--mode student" in script
+    assert "--student-n-samples 6" in script
+    assert "--student-temperature 1.0" in script
+    assert "--student-max-tokens 8192" in script
+    assert "--student-base-url http://127.0.0.1:8000/v1" in script
+    assert "--student-model gemma-4-e4b-sft-merged" in script
+    assert "--student-output /outputs/rollouts/sft-e4b-student/rollouts_student.jsonl" in script
+    assert "--concurrency 32" in script
+    assert "--resume" in script
+
+
+def test_eval_summary_and_materialize_snippets_execute_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Verify summary snippet reads report JSONs and computes SFT - Base deltas.
+    run_dir = tmp_path / "eval_run"
+    for tag, std_pass, hard_pass, std_trunc in (
+        ("sft", 0.65, 0.25, 0.02),
+        ("base", 0.40, 0.08, 0.05),
+    ):
+        (run_dir / tag).mkdir(parents=True)
+        (run_dir / tag / "standard_report.json").write_text(
+            json.dumps(
+                {
+                    "overall": {
+                        "total": 216,
+                        "compile_rate": 0.95,
+                        "pass_rate": std_pass,
+                        "mean_reward": std_pass + 0.1,
+                        "truncation_rate": std_trunc,
+                        "format_error_rate": 0.01,
+                    },
+                    "by_opt_level": {
+                        "O3": {"total": 72, "compile_rate": 0.94, "pass_rate": std_pass, "mean_reward": 0.7}
+                    },
+                    "status_counts": {"passed": 100},
+                    "finish_reason_counts": {"stop": 210, "length": 6},
+                    "api_errors": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (run_dir / tag / "hard_report.json").write_text(
+            json.dumps(
+                {
+                    "overall": {
+                        "total": 24,
+                        "compile_rate": 0.90,
+                        "pass_rate": hard_pass,
+                        "mean_reward": hard_pass + 0.2,
+                        "truncation_rate": 0.0,
+                        "format_error_rate": 0.0,
+                    },
+                    "by_opt_level": {
+                        "O3": {"total": 24, "compile_rate": 0.90, "pass_rate": hard_pass, "mean_reward": 0.5}
+                    },
+                    "status_counts": {"passed": 6},
+                    "api_errors": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    summary_cmd = run_hf_job.build_eval_summary_command(
+        run_dir=str(run_dir),
+        model_tags=("sft", "base"),
+    )
+    assert summary_cmd[:2] == ["python3", "-c"]
+    compile(summary_cmd[2], "<eval-summary>", "exec")
+    exec(summary_cmd[2], {})
+    out = capsys.readouterr().out
+    assert "=== HOLDOUT_EVAL_SUMMARY_START ===" in out
+    assert "=== HOLDOUT_EVAL_SUMMARY_END ===" in out
+    payload = out.split("=== HOLDOUT_EVAL_SUMMARY_START ===", 1)[1].split(
+        "=== HOLDOUT_EVAL_SUMMARY_END ===", 1
+    )[0]
+    parsed = json.loads(payload)
+    assert parsed["deltas"]["sft_minus_base"]["standard"]["overall"]["pass_rate"] == pytest.approx(0.25)
+    assert parsed["deltas"]["sft_minus_base"]["standard"]["overall"]["truncation_rate"] == pytest.approx(-0.03)
+    assert parsed["deltas"]["sft_minus_base"]["hard"]["overall"]["pass_rate"] == pytest.approx(0.17)
+    assert (run_dir / "summary.json").is_file()
+
+    # 2. Verify task materialization snippet iterates all splits (including validation).
+    dest_jsonl = tmp_path / "tasks.jsonl"
+
+    def _fake_load_dataset(repo: str, cfg: str) -> dict[str, list[dict[str, Any]]]:
+        assert repo == "johmaru/gemma-decompile-halo"
+        assert cfg == "env_grpo"
+        return {
+            "train": [{"func_id": "f1", "opt_level": "O3"}],
+            "validation": [{"func_id": "f2", "opt_level": "O2"}],
+        }
+
+    monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=_fake_load_dataset))
+    mat_cmd = run_hf_job.build_materialize_tasks_command(dest_path=str(dest_jsonl))
+    assert mat_cmd[:2] == ["python3", "-c"]
+    compile(mat_cmd[2], "<materialize-tasks>", "exec")
+    exec(mat_cmd[2], {})
+    rows = [json.loads(line) for line in dest_jsonl.read_text(encoding="utf-8").splitlines()]
+    assert [r["func_id"] for r in rows] == ["f1", "f2"]
+
+
+def test_vllm_subcommands_cli_dry_run_never_leaks_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel_hf = "hf_VLLM_SECRET_999"
+    sentinel_gh = "ghp_VLLM_SECRET_888"
+    monkeypatch.setenv("HF_TOKEN", sentinel_hf)
+    monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
+
+    for argv in (
+        ["eval_holdout", "--no-include-base", "--run-id", "dry-eval", "--dry-run"],
+        ["collect_student_rollouts", "--n-samples", "6", "--run-id", "dry-rollouts", "--dry-run"],
+    ):
+        rc = run_hf_job.main(argv)
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert captured.out.startswith("[DRY-RUN] hf jobs run ")
+        assert run_hf_job.HALO_VLLM_IMAGE in captured.out
+        assert sentinel_hf not in captured.out
+        assert sentinel_gh not in captured.out
+        assert sentinel_hf not in captured.err
+        assert sentinel_gh not in captured.err
 
 
 def test_referenced_sft_configs_exist_and_align_with_hub_dataset() -> None:

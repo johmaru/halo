@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from scripts.eval_baseline.evaluate import (
+    _build_prediction_record,
     is_loopback_url,
     load_eval_dataset,
     parse_hub_dataset_spec,
@@ -20,7 +21,11 @@ from scripts.eval_baseline.evaluate import (
 from scripts.eval_baseline.evaluate import (
     main as evaluate_main,
 )
-from scripts.eval_baseline.metrics import render_markdown_report
+from scripts.eval_baseline.metrics import (
+    _compute_slice_metrics,
+    compute_eval_report,
+    render_markdown_report,
+)
 from scripts.eval_baseline.openai_client import (
     OpenAIChatConfig,
     call_chat_completion,
@@ -29,6 +34,7 @@ from scripts.eval_baseline.openai_client import (
 )
 from scripts.eval_baseline.run_suite import main as run_suite_main
 from scripts.offline_prep.holdout_seeds.bitwise import BITWISE_SEEDS
+from verifier.models import RewardBreakdown, VerificationResult
 
 
 def _make_sample_dataset(path: Path) -> None:
@@ -659,3 +665,356 @@ def test_evaluate_non_loopback_api_key_fail_fast(
         resolve_eval_api_key("https://inference.baseten.co/v1", "BASETEN_API_KEY")
         == "bt-secret-token"
     )
+
+
+def _make_verification_result(
+    func_id: str,
+    *,
+    status: str = "ok",
+    compiled: bool = True,
+    reward: float = 1.0,
+    extracted_code: str | None = "int f(void) { return 0; }",
+    passed_cases: int = 1,
+    total_cases: int = 1,
+) -> VerificationResult:
+    breakdown = RewardBreakdown(
+        compile_score=0.2 if compiled else 0.0,
+        zero_warning_score=0.1 if compiled else 0.0,
+        ghidra_clean_score=0.1 if extracted_code is not None else 0.0,
+        functional_score=0.6 if status == "ok" else 0.0,
+        total=reward,
+    )
+    return VerificationResult(
+        func_id=func_id,
+        reward=reward,
+        breakdown=breakdown,
+        status=status,  # type: ignore[arg-type]
+        extracted_code=extracted_code,
+        compiled=compiled,
+        passed_cases=passed_cases,
+        total_cases=total_cases,
+    )
+
+
+def test_openai_finish_reason_extraction_non_streaming_and_streaming() -> None:
+    scenarios: list[tuple[bool, Any, str | None]] = [
+        (False, "stop", "stop"),
+        (False, "length", "length"),
+        (False, None, None),
+        (True, "stop", "stop"),
+        (True, "length", "length"),
+        (True, None, None),
+    ]
+    call_index = 0
+
+    class _FinishReasonHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            nonlocal call_index
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            is_stream, raw_reason, _expected = scenarios[call_index]
+            call_index += 1
+
+            if is_stream:
+                final_choice: dict[str, Any] = {"index": 0, "delta": {}}
+                if raw_reason is not None:
+                    final_choice["finish_reason"] = raw_reason
+                events = [
+                    {"choices": [{"index": 0, "delta": {"content": "int ok(void) { return 1; }"}}]},
+                    {"choices": [final_choice]},
+                    {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+                ]
+                chunks = [f"data: {json.dumps(ev)}\n\n".encode() for ev in events]
+                chunks.append(b"data: [DONE]\n\n")
+                payload = b"".join(chunks)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                choice: dict[str, Any] = {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "int ok(void) { return 1; }"},
+                }
+                if raw_reason is not None:
+                    choice["finish_reason"] = raw_reason
+                payload = json.dumps(
+                    {
+                        "id": "chatcmpl-fr",
+                        "choices": [choice],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FinishReasonHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for is_stream, _raw_reason, expected in scenarios:
+            cfg = OpenAIChatConfig(
+                base_url=f"http://127.0.0.1:{port}/v1",
+                model="gemma4-test",
+                stream=is_stream,
+            )
+            out = call_chat_completion([{"role": "user", "content": "hi"}], cfg)
+            assert out.finish_reason == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_build_prediction_record_finish_reason() -> None:
+    row = {"func_id": "fn_a", "opt_level": "O2", "category": "bitwise"}
+    res = _make_verification_result("fn_a")
+
+    rec_default = _build_prediction_record(row, res, "resp")
+    assert rec_default["finish_reason"] is None
+
+    rec_length = _build_prediction_record(row, res, "resp", finish_reason="length")
+    assert rec_length["finish_reason"] == "length"
+
+    rec_stop = _build_prediction_record(row, res, "resp", finish_reason="stop")
+    assert rec_stop["finish_reason"] == "stop"
+
+
+def test_metrics_truncation_format_error_and_finish_reason_counts() -> None:
+    empty_slice = _compute_slice_metrics([])
+    assert empty_slice["truncation_rate"] == 0.0
+    assert empty_slice["format_error_rate"] == 0.0
+
+    rows = [
+        {"func_id": "f1", "opt_level": "O1", "category": "bitwise"},
+        {"func_id": "f2", "opt_level": "O1", "category": "bitwise"},
+        {"func_id": "f3", "opt_level": "O2", "category": "string"},
+        {"func_id": "f4", "opt_level": "O2", "category": "string"},
+    ]
+    results = [
+        _make_verification_result("f1", status="ok", compiled=True, reward=1.0),
+        _make_verification_result(
+            "f2",
+            status="format_error",
+            compiled=False,
+            reward=0.0,
+            extracted_code=None,
+            passed_cases=0,
+        ),
+        _make_verification_result(
+            "f3",
+            status="format_error",
+            compiled=False,
+            reward=0.0,
+            extracted_code=None,
+            passed_cases=0,
+        ),
+        _make_verification_result("f4", status="compile_failed", compiled=False, reward=0.1),
+    ]
+    finish_reasons = ["stop", "length", None, "length"]
+
+    report = compute_eval_report(
+        rows,
+        results,
+        mode="openai_api",
+        model_name="test-model",
+        prompt_chars=[100, 100, 100, 100],
+        completion_chars=[50, 200, 20, 200],
+        finish_reasons=finish_reasons,
+    )
+    assert report["overall"]["truncation_rate"] == pytest.approx(0.5)
+    assert report["overall"]["format_error_rate"] == pytest.approx(0.5)
+    assert report["by_opt_level"]["O1"]["truncation_rate"] == pytest.approx(0.5)
+    assert report["by_opt_level"]["O1"]["format_error_rate"] == pytest.approx(0.5)
+    assert report["by_opt_level"]["O2"]["truncation_rate"] == pytest.approx(0.5)
+    assert report["by_opt_level"]["O2"]["format_error_rate"] == pytest.approx(0.5)
+    assert report["by_category"]["bitwise"]["truncation_rate"] == pytest.approx(0.5)
+    assert report["by_category"]["string"]["format_error_rate"] == pytest.approx(0.5)
+    assert report["finish_reason_counts"] == {"length": 2, "stop": 1, "unknown": 1}
+
+    md = render_markdown_report(report)
+    assert "| Truncated | Format Err |" in md
+    assert "## Finish Reason Counts" in md
+    assert "| `length` | 2 |" in md
+    assert "| `stop` | 1 |" in md
+    assert "| `unknown` | 1 |" in md
+
+    # Backward compatibility: legacy rows without finish_reason key and omitted finish_reasons arg.
+    legacy_report = compute_eval_report(
+        rows,
+        results,
+        mode="openai_api",
+        model_name="legacy-model",
+        prompt_chars=[100, 100, 100, 100],
+        completion_chars=[50, 200, 20, 200],
+    )
+    assert legacy_report["overall"]["truncation_rate"] == 0.0
+    assert legacy_report["overall"]["format_error_rate"] == pytest.approx(0.5)
+    assert legacy_report["finish_reason_counts"] == {"unknown": 4}
+
+    # Backward compatibility: prediction rows carrying finish_reason directly in row dicts.
+    pred_rows = [{**row, "finish_reason": fr} for row, fr in zip(rows, finish_reasons, strict=True)]
+    from_rows_report = compute_eval_report(
+        pred_rows,
+        results,
+        mode="openai_api",
+        model_name="row-model",
+        prompt_chars=[100, 100, 100, 100],
+        completion_chars=[50, 200, 20, 200],
+    )
+    assert from_rows_report["overall"]["truncation_rate"] == pytest.approx(0.5)
+    assert from_rows_report["finish_reason_counts"] == {"length": 2, "stop": 1, "unknown": 1}
+
+    # Backward compatibility: rendering a legacy report dict lacking the new keys.
+    legacy_dict = {
+        "mode": "openai_api",
+        "model": "old",
+        "overall": {
+            "total": 1,
+            "compile_rate": 1.0,
+            "zero_warning_rate": 1.0,
+            "ghidra_clean_rate": 1.0,
+            "compiled_and_clean_rate": 1.0,
+            "pass_rate": 1.0,
+            "mean_reward": 1.0,
+        },
+        "by_opt_level": {},
+        "by_category": {},
+        "status_counts": {"ok": 1},
+        "length_stats": {},
+    }
+    legacy_md = render_markdown_report(legacy_dict)
+    assert "| overall | 1 | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | 0.0% | 1.0000 |" in legacy_md
+    assert "## Finish Reason Counts" not in legacy_md
+
+
+def test_evaluate_openai_api_truncation_format_error_and_resume_compat(tmp_path: Path) -> None:
+    ds_path = tmp_path / "mini.jsonl"
+    _make_sample_dataset(ds_path)
+    seed0 = BITWISE_SEEDS[0]
+    seed1 = BITWISE_SEEDS[1]
+
+    class _MixedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            user_msg = body["messages"][-1]["content"]
+            if seed0.symbol_name in user_msg:
+                choice = {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": f"```c\n{seed0.reference_c}```"},
+                    "finish_reason": "stop",
+                }
+            else:
+                choice = {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "not valid fenced code"},
+                    "finish_reason": "length",
+                }
+            resp_bytes = json.dumps(
+                {
+                    "id": "chatcmpl-mixed",
+                    "choices": [choice],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 80},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp_bytes)))
+            self.end_headers()
+            self.wfile.write(resp_bytes)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MixedHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        out_json = tmp_path / "mixed_report.json"
+        out_md = tmp_path / "mixed_report.md"
+        out_preds = tmp_path / "mixed_preds.jsonl"
+        assert (
+            evaluate_main(
+                [
+                    "--dataset",
+                    str(ds_path),
+                    "--mode",
+                    "openai_api",
+                    "--base-url",
+                    f"http://127.0.0.1:{port}/v1",
+                    "--model",
+                    "gemma4-test",
+                    "--require-fence",
+                    "--concurrency",
+                    "1",
+                    "--quiet",
+                    "--output-json",
+                    str(out_json),
+                    "--output-md",
+                    str(out_md),
+                    "--output-predictions",
+                    str(out_preds),
+                ]
+            )
+            == 0
+        )
+
+        # Resume from the written predictions (preserving finish_reason without calling server again).
+        resumed_json = tmp_path / "resumed_report.json"
+        assert (
+            evaluate_main(
+                [
+                    "--dataset",
+                    str(ds_path),
+                    "--mode",
+                    "openai_api",
+                    "--base-url",
+                    f"http://127.0.0.1:{port}/v1",
+                    "--model",
+                    "gemma4-test",
+                    "--require-fence",
+                    "--concurrency",
+                    "1",
+                    "--resume",
+                    "--quiet",
+                    "--output-json",
+                    str(resumed_json),
+                    "--output-predictions",
+                    str(out_preds),
+                ]
+            )
+            == 0
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    pred_rows = [
+        json.loads(line)
+        for line in out_preds.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["finish_reason"] for r in pred_rows] == ["stop", "length"]
+    assert [r["func_id"] for r in pred_rows] == [seed0.func_id, seed1.func_id]
+
+    for report_path in (out_json, resumed_json):
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        assert report["overall"]["truncation_rate"] == pytest.approx(0.5)
+        assert report["overall"]["format_error_rate"] == pytest.approx(0.5)
+        assert report["by_opt_level"]["O1"]["truncation_rate"] == 0.0
+        assert report["by_opt_level"]["O2"]["truncation_rate"] == 1.0
+        assert report["by_opt_level"]["O2"]["format_error_rate"] == 1.0
+        assert report["finish_reason_counts"] == {"length": 1, "stop": 1}
+
+    md_text = out_md.read_text(encoding="utf-8")
+    assert "| Truncated | Format Err |" in md_text
+    assert "## Finish Reason Counts" in md_text

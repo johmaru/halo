@@ -171,6 +171,7 @@ def _build_prediction_record(
     *,
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
+    finish_reason: str | None = None,
     elapsed_s: float = 0.0,
     api_error: str = "",
 ) -> dict[str, Any]:
@@ -190,6 +191,7 @@ def _build_prediction_record(
         "total_cases": res.total_cases,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
+        "finish_reason": finish_reason,
         "elapsed_s": round(elapsed_s, 3),
         "api_error": api_error,
         "response": resp,
@@ -254,6 +256,7 @@ def evaluate_rows(
 
     api_prompt_tokens: list[int] = []
     api_completion_tokens: list[int] = []
+    finish_reasons_by_idx: list[str | None] | None = None
     api_error_count = 0
 
     if mode in ("raw_ghidra", "reference"):
@@ -297,6 +300,7 @@ def evaluate_rows(
         ordered_records: list[dict[str, Any] | None] = [None] * total
         prompt_tokens_by_idx: list[int | None] = [None] * total
         completion_tokens_by_idx: list[int | None] = [None] * total
+        finish_reasons_by_idx = [None] * total
 
         lock = threading.Lock()
         done_count = 0
@@ -332,6 +336,10 @@ def evaluate_rows(
                 c_tok_raw = cached.get("completion_tokens")
                 p_tok = int(p_tok_raw) if isinstance(p_tok_raw, int) else None
                 c_tok = int(c_tok_raw) if isinstance(c_tok_raw, int) else None
+                fr_raw = cached.get("finish_reason")
+                finish_reason = (
+                    fr_raw.strip() if isinstance(fr_raw, str) and fr_raw.strip() else None
+                )
                 elapsed_raw = cached.get("elapsed_s")
                 elapsed_s = float(elapsed_raw) if isinstance(elapsed_raw, (int, float)) else 0.0
                 api_error = ""
@@ -344,11 +352,13 @@ def evaluate_rows(
                     resp = out.raw_response_text
                     p_tok = out.prompt_tokens
                     c_tok = out.completion_tokens
+                    finish_reason = out.finish_reason
                     api_error = ""
                 except Exception as exc:
                     resp = ""
                     p_tok = None
                     c_tok = None
+                    finish_reason = None
                     api_error = str(exc)
                 elapsed_s = time.monotonic() - t0
 
@@ -359,6 +369,7 @@ def evaluate_rows(
                 resp,
                 prompt_tokens=p_tok,
                 completion_tokens=c_tok,
+                finish_reason=finish_reason,
                 elapsed_s=elapsed_s,
                 api_error=api_error,
             )
@@ -369,6 +380,8 @@ def evaluate_rows(
                 ordered_records[idx] = record
                 prompt_tokens_by_idx[idx] = p_tok
                 completion_tokens_by_idx[idx] = c_tok
+                assert finish_reasons_by_idx is not None
+                finish_reasons_by_idx[idx] = finish_reason
 
                 done_count += 1
                 if api_error:
@@ -446,6 +459,7 @@ def evaluate_rows(
         completion_chars=completion_chars,
         prompt_tokens=api_prompt_tokens or None,
         completion_tokens=api_completion_tokens or None,
+        finish_reasons=finish_reasons_by_idx,
     )
     if mode == "openai_api":
         report["api_errors"] = api_error_count
