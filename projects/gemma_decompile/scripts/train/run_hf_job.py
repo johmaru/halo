@@ -77,6 +77,13 @@ DEFAULT_BRANCH = "work"
 DEFAULT_HUB_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 DEFAULT_HUB_TRAIN_CONFIG = "sft"
 DEFAULT_MERGED_NAME = "sft-gemma4-e4b-merged"
+HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
+    ".tmp*",
+    "*/.tmp*",
+    "*.tmp",
+    ".fuse_hidden*",
+    "*/.fuse_hidden*",
+)
 
 VALID_MODES: tuple[str, ...] = ("smoke_sft", "train_sft_e4b")
 VALID_VARIANTS: tuple[str, ...] = ("lora", "full")
@@ -406,13 +413,14 @@ def build_private_hub_push_command(
     validate_hub_repo_id(hub_model_id, label="hub_model_id")
     repo_json = json.dumps(hub_model_id)
     msg_json = json.dumps(commit_message)
+    ignore_json = json.dumps(list(HUB_UPLOAD_IGNORE_PATTERNS))
     code = (
         "import sys; from huggingface_hub import HfApi; "
         "folder = sys.argv[1]; "
         "api = HfApi(); "
         f'api.create_repo(repo_id={repo_json}, repo_type="model", private=True, exist_ok=True); '
         f'api.upload_folder(folder_path=folder, repo_id={repo_json}, '
-        f'repo_type="model", commit_message={msg_json})'
+        f'repo_type="model", commit_message={msg_json}, ignore_patterns={ignore_json})'
     )
     return ["python", "-c", code, folder_path]
 

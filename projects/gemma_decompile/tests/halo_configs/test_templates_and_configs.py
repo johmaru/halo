@@ -20,6 +20,7 @@ from scripts.train.modal_halo import (
     HALO_HOPPER_IMAGE,
     HALO_VLLM_IMAGE,
     HF_SECRET_NAME,
+    HUB_UPLOAD_IGNORE_PATTERNS,
     REMOTE_HALO_COMPAT_DIR,
     REMOTE_PROJECT_DIR,
     SHARED_CONTAINER_ENV,
@@ -489,9 +490,18 @@ def test_push_checkpoint_to_private_hub_enforces_private_true(
         "private": True,
         "exist_ok": True,
     }
+    expected_ignore_patterns = [
+        ".tmp*",
+        "*/.tmp*",
+        "*.tmp",
+        ".fuse_hidden*",
+        "*/.fuse_hidden*",
+    ]
+    assert list(HUB_UPLOAD_IGNORE_PATTERNS) == expected_ignore_patterns
     assert calls["upload_folder"] == {
         "folder_path": str(ckpt_dir),
         "repo_id": "johmaru/gemma-4-e4b-decompile-sft",
         "repo_type": "model",
         "commit_message": "Upload Stage-1 SFT",
+        "ignore_patterns": expected_ignore_patterns,
     }

@@ -65,6 +65,13 @@ THINKING_TOGGLE_TEMPLATE = (
 DEFAULT_MERGED_CKPT = f"{VOLUME_MOUNT}/checkpoints/sft-gemma4-e4b-merged"
 DEFAULT_STUDENT_ROLLOUTS = f"{VOLUME_MOUNT}/rollouts/rollouts_student.jsonl"
 DEFAULT_HUB_TRAIN_REPO = "johmaru/gemma-decompile-halo"
+HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
+    ".tmp*",
+    "*/.tmp*",
+    "*.tmp",
+    ".fuse_hidden*",
+    "*/.fuse_hidden*",
+)
 
 VLLM_IMAGE_BASE_PYTHONPATH = "/opt/vllm_patches:/opt/nccl_compat"
 
@@ -163,6 +170,7 @@ def push_checkpoint_to_private_hub(
         repo_id=repo_id,
         repo_type="model",
         commit_message=commit_message,
+        ignore_patterns=list(HUB_UPLOAD_IGNORE_PATTERNS),
     )
     return repo_id
 

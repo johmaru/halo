@@ -7,12 +7,13 @@ import re
 import shlex
 import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
-from scripts.train import run_hf_job
+from scripts.train import modal_halo, run_hf_job
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -149,6 +150,10 @@ def test_train_sft_e4b_lora_with_merge_and_optional_private_hub_push() -> None:
         in script_push_merged
     )
     assert "upload_folder(folder_path=folder," in script_push_merged
+    assert (
+        'ignore_patterns=[".tmp*", "*/.tmp*", "*.tmp", ".fuse_hidden*", "*/.fuse_hidden*"]'
+        in script_push_merged
+    )
     assert script_push_merged.rstrip().endswith("/outputs/checkpoints/sft-gemma4-e4b-merged")
 
     cmd_push_adapter = run_hf_job.build_hf_job_command(
@@ -319,6 +324,57 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
         script = cmd[-1]
         shell_vars = set(re.findall(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", script))
         assert shell_vars <= {"${LATEST_CKPT}"}
+
+
+def test_private_hub_push_command_compiles_and_passes_ignore_patterns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_patterns = [
+        ".tmp*",
+        "*/.tmp*",
+        "*.tmp",
+        ".fuse_hidden*",
+        "*/.fuse_hidden*",
+    ]
+    assert list(run_hf_job.HUB_UPLOAD_IGNORE_PATTERNS) == expected_patterns
+    assert run_hf_job.HUB_UPLOAD_IGNORE_PATTERNS == modal_halo.HUB_UPLOAD_IGNORE_PATTERNS
+
+    cmd = run_hf_job.build_private_hub_push_command(
+        folder_path="/outputs/checkpoints/sft-gemma4-e4b-merged",
+        hub_model_id="johmaru/gemma4-e4b-decompile-sft-merged",
+        commit_message="Upload Stage-1 SFT merged checkpoint",
+    )
+    assert cmd[:2] == ["python", "-c"]
+    assert cmd[3] == "/outputs/checkpoints/sft-gemma4-e4b-merged"
+    code = cmd[2]
+    compile(code, "<hub-push>", "exec")
+
+    calls: dict[str, Any] = {}
+
+    class _FakeHfApi:
+        def create_repo(self, **kwargs: Any) -> None:
+            calls["create_repo"] = kwargs
+
+        def upload_folder(self, **kwargs: Any) -> None:
+            calls["upload_folder"] = kwargs
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(HfApi=_FakeHfApi))
+    monkeypatch.setattr(sys, "argv", ["<hub-push>", cmd[3]])
+    exec(code, {})
+
+    assert calls["create_repo"] == {
+        "repo_id": "johmaru/gemma4-e4b-decompile-sft-merged",
+        "repo_type": "model",
+        "private": True,
+        "exist_ok": True,
+    }
+    assert calls["upload_folder"] == {
+        "folder_path": "/outputs/checkpoints/sft-gemma4-e4b-merged",
+        "repo_id": "johmaru/gemma4-e4b-decompile-sft-merged",
+        "repo_type": "model",
+        "commit_message": "Upload Stage-1 SFT merged checkpoint",
+        "ignore_patterns": expected_patterns,
+    }
 
 
 def test_git_sync_snippet_compiles_and_sets_ephemeral_git_config_env(
