@@ -133,9 +133,13 @@ def test_train_sft_e4b_lora_with_merge_and_optional_private_hub_push() -> None:
     assert 'Path("/outputs/checkpoints/sft-gemma4-e4b-lora")' in script_no_push
     assert "/workspace/projects/gemma_decompile/scripts/train/merge_sft_lora.py" in script_no_push
     assert '--adapter-dir "${LATEST_CKPT}"' in script_no_push
-    assert "--output-dir /outputs/checkpoints/sft-gemma4-e4b-merged" in script_no_push
+    assert "--output-dir /tmp/sft-gemma4-e4b-merged" in script_no_push
+    assert "--output-dir /outputs/checkpoints/sft-gemma4-e4b-merged" not in script_no_push
     assert "--halo-dir /workspace" in script_no_push
     assert "--streaming" in script_no_push
+    assert "shutil.copyfile(p, target)" in script_no_push
+    assert "/outputs/checkpoints/sft-gemma4-e4b-merged" in script_no_push
+    assert "rm -rf /tmp/sft-gemma4-e4b-merged" in script_no_push
     assert "upload_folder" not in script_no_push
 
     cmd_push_merged = run_hf_job.build_hf_job_command(
@@ -146,6 +150,7 @@ def test_train_sft_e4b_lora_with_merge_and_optional_private_hub_push() -> None:
         hub_model_id="johmaru/gemma4-e4b-decompile-sft-merged",
     )
     script_push_merged = cmd_push_merged[-1]
+    assert "--output-dir /tmp/sft-gemma4-e4b-merged" in script_push_merged
     assert (
         'create_repo(repo_id="johmaru/gemma4-e4b-decompile-sft-merged", repo_type="model", private=True, exist_ok=True)'
         in script_push_merged
@@ -155,7 +160,9 @@ def test_train_sft_e4b_lora_with_merge_and_optional_private_hub_push() -> None:
         'ignore_patterns=[".tmp*", "*/.tmp*", "*.tmp", ".fuse_hidden*", "*/.fuse_hidden*"]'
         in script_push_merged
     )
-    assert script_push_merged.rstrip().endswith("/outputs/checkpoints/sft-gemma4-e4b-merged")
+    assert " /tmp/sft-gemma4-e4b-merged\n" in script_push_merged
+    assert "shutil.copyfile(p, target)" not in script_push_merged
+    assert script_push_merged.rstrip().endswith("rm -rf /tmp/sft-gemma4-e4b-merged")
 
     cmd_push_adapter = run_hf_job.build_hf_job_command(
         mode="train_sft_e4b",
@@ -306,8 +313,15 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
             push_to_hub=True,
             hub_model_id="johmaru/gemma4-e4b-decompile-grpo-merged",
         ),
+        run_hf_job.build_hf_job_command(
+            mode="merge_and_push",
+            adapter_dir="/outputs/checkpoints/offline-grpo-gemma4-e4b-lora/checkpoint-591",
+            merged_name="offline-grpo-gemma4-e4b-merged",
+            push_to_hub=True,
+            hub_model_id="johmaru/gemma4-e4b-decompile-grpo-merged",
+        ),
     ]
-    assert len(commands) == len(run_hf_job.VALID_MODES) == 6
+    assert len(commands) == len(run_hf_job.VALID_MODES) == 7
     forbidden_substrings = (
         "$GITHUB_TOKEN",
         "${GITHUB_TOKEN}",
@@ -507,6 +521,20 @@ def test_non_dry_run_executes_subprocess_and_propagates_exit_code(
             {"mode": "train_offline_grpo_e4b", "push_to_hub": True, "hub_model_id": "badrepo"},
             "Invalid hub_model_id",
         ),
+        (
+            {"mode": "merge_and_push", "adapter_dir": "relative/path"},
+            "Invalid adapter_dir",
+        ),
+        (
+            {"mode": "merge_and_push", "adapter_dir": "/outputs/../etc/passwd"},
+            "Invalid adapter_dir",
+        ),
+        ({"mode": "merge_and_push", "push_to_hub": True}, "--push-to-hub requires --hub-model-id"),
+        ({"mode": "merge_and_push", "hub_model_id": "johmaru/m"}, "--hub-model-id requires --push-to-hub"),
+        (
+            {"mode": "merge_and_push", "push_to_hub": True, "hub_model_id": "badrepo"},
+            "Invalid hub_model_id",
+        ),
     ],
 )
 def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str) -> None:
@@ -530,6 +558,9 @@ def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str
         ["smoke_offline_grpo", "--max-steps", "0"],
         ["train_offline_grpo_e4b", "--push-to-hub"],
         ["train_offline_grpo_e4b", "--hub-model-id", "johmaru/private-grpo"],
+        ["merge_and_push", "--adapter-dir", "relative/ckpt"],
+        ["merge_and_push", "--push-to-hub"],
+        ["merge_and_push", "--hub-model-id", "johmaru/private-merged"],
     ],
 )
 def test_cli_rejects_invalid_arguments_cleanly(argv: list[str]) -> None:
@@ -932,8 +963,12 @@ def test_train_offline_grpo_e4b_with_merge_and_optional_private_hub_push() -> No
     assert "LATEST_CKPT=$(" in script
     assert "/workspace/projects/gemma_decompile/scripts/train/merge_sft_lora.py" in script
     assert '--adapter-dir "${LATEST_CKPT}"' in script
-    assert "--output-dir /outputs/checkpoints/offline-grpo-gemma4-e4b-merged" in script
+    assert "--output-dir /tmp/offline-grpo-gemma4-e4b-merged" in script
+    assert "--output-dir /outputs/checkpoints/offline-grpo-gemma4-e4b-merged" not in script
     assert "--streaming" in script
+    assert "shutil.copyfile(p, target)" in script
+    assert "/outputs/checkpoints/offline-grpo-gemma4-e4b-merged" in script
+    assert "rm -rf /tmp/offline-grpo-gemma4-e4b-merged" in script
     assert "upload_folder" not in script
 
     cmd_push = run_hf_job.build_hf_job_command(
@@ -945,6 +980,7 @@ def test_train_offline_grpo_e4b_with_merge_and_optional_private_hub_push() -> No
     )
     script_push = cmd_push[-1]
     assert "--overwrite_output_dir=true" in script_push
+    assert "--output-dir /tmp/offline-grpo-gemma4-e4b-merged" in script_push
     assert (
         'create_repo(repo_id="johmaru/gemma4-e4b-decompile-grpo-merged", repo_type="model", private=True, exist_ok=True)'
         in script_push
@@ -953,7 +989,9 @@ def test_train_offline_grpo_e4b_with_merge_and_optional_private_hub_push() -> No
         'ignore_patterns=[".tmp*", "*/.tmp*", "*.tmp", ".fuse_hidden*", "*/.fuse_hidden*"]'
         in script_push
     )
-    assert script_push.rstrip().endswith("/outputs/checkpoints/offline-grpo-gemma4-e4b-merged")
+    assert " /tmp/offline-grpo-gemma4-e4b-merged\n" in script_push
+    assert "shutil.copyfile(p, target)" not in script_push
+    assert script_push.rstrip().endswith("rm -rf /tmp/offline-grpo-gemma4-e4b-merged")
 
     cmd_no_merge = run_hf_job.build_hf_job_command(
         mode="train_offline_grpo_e4b",
@@ -1094,6 +1132,20 @@ def test_vllm_subcommands_cli_dry_run_never_leaks_secrets(
             ],
             run_hf_job.HALO_HOPPER_IMAGE,
         ),
+        (
+            [
+                "merge_and_push",
+                "--adapter-dir",
+                "/outputs/checkpoints/offline-grpo-gemma4-e4b-lora/checkpoint-591",
+                "--merged-name",
+                "offline-grpo-gemma4-e4b-merged",
+                "--push-to-hub",
+                "--hub-model-id",
+                "johmaru/gemma4-e4b-decompile-grpo-merged",
+                "--dry-run",
+            ],
+            run_hf_job.HALO_HOPPER_IMAGE,
+        ),
     ):
         rc = run_hf_job.main(argv)
         assert rc == 0
@@ -1123,3 +1175,101 @@ def test_referenced_sft_and_offline_grpo_configs_exist_and_align_with_hub_datase
     )
     assert grpo_parsed["model_name_or_path"] == run_hf_job.DEFAULT_BASE_MODEL
     assert grpo_parsed["report_to"] == "none"
+
+
+def test_merge_and_push_command_construction_and_flavors() -> None:
+    cmd = run_hf_job.build_hf_job_command(
+        mode="merge_and_push",
+        adapter_dir="/outputs/checkpoints/offline-grpo-gemma4-e4b-lora/checkpoint-591",
+        merged_name="offline-grpo-gemma4-e4b-merged",
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-grpo-merged",
+    )
+    assert cmd[:4] == ["hf", "jobs", "run", "--detach"]
+    assert cmd[cmd.index("--flavor") + 1] == "h200"
+    assert cmd[cmd.index("--timeout") + 1] == "30m"
+    assert cmd[cmd.index("--name") + 1] == "halo-e4b-merge-h200"
+    assert run_hf_job.HALO_HOPPER_IMAGE in cmd
+
+    secrets = _extract_secret_names(cmd)
+    assert secrets == ["HF_TOKEN", "GITHUB_TOKEN"]
+
+    env_map = _extract_env_map(cmd)
+    assert env_map["TMPDIR"] == "/tmp"
+    assert env_map["HF_HOME"] == "/outputs/hf"
+    assert env_map["PYTHONPATH"].startswith(f"{run_hf_job.REMOTE_HALO_COMPAT_DIR}:")
+
+    script = cmd[-1]
+    assert "LATEST_CKPT=$(" in script
+    assert 'Path("/outputs/checkpoints/offline-grpo-gemma4-e4b-lora/checkpoint-591")' in script
+    assert "rm -rf /tmp/offline-grpo-gemma4-e4b-merged" in script
+    assert "/workspace/projects/gemma_decompile/scripts/train/merge_sft_lora.py" in script
+    assert '--adapter-dir "${LATEST_CKPT}"' in script
+    assert "--output-dir /tmp/offline-grpo-gemma4-e4b-merged" in script
+    assert "--dtype bfloat16" in script
+    assert "--streaming" in script
+    assert (
+        'create_repo(repo_id="johmaru/gemma4-e4b-decompile-grpo-merged", repo_type="model", private=True, exist_ok=True)'
+        in script
+    )
+    assert " /tmp/offline-grpo-gemma4-e4b-merged\n" in script
+    assert "shutil.copyfile(p, target)" not in script
+    assert script.rstrip().endswith("rm -rf /tmp/offline-grpo-gemma4-e4b-merged")
+
+    # Non-push mode copies clean non-temp files into /outputs/checkpoints/<merged_name>, and supports extra merge flavors.
+    cmd_bucket_only = run_hf_job.build_hf_job_command(
+        mode="merge_and_push",
+        flavor="l4x1",
+        adapter_dir="/outputs/checkpoints/offline-grpo-gemma4-e4b-lora",
+        merged_name="offline-grpo-gemma4-e4b-merged",
+        merge_dtype="float16",
+        merge_streaming=False,
+        push_to_hub=False,
+    )
+    assert cmd_bucket_only[cmd_bucket_only.index("--flavor") + 1] == "l4x1"
+    assert run_hf_job.HALO_HOPPER_IMAGE in cmd_bucket_only
+    script_bucket = cmd_bucket_only[-1]
+    assert "--dtype float16" in script_bucket
+    assert "--streaming" not in script_bucket
+    assert "upload_folder" not in script_bucket
+    assert "shutil.copyfile(p, target)" in script_bucket
+    assert "/outputs/checkpoints/offline-grpo-gemma4-e4b-merged" in script_bucket
+
+
+def test_copy_clean_dir_snippet_skips_temp_files_without_os_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "src_merged"
+    dst = tmp_path / "dst_bucket"
+    (src / "sub").mkdir(parents=True)
+    (src / ".tmp_dir").mkdir(parents=True)
+    (src / "config.json").write_text('{"ok": true}', encoding="utf-8")
+    (src / "sub" / "nested.txt").write_text("hello", encoding="utf-8")
+    (src / ".tmp12345").write_text("junk", encoding="utf-8")
+    (src / "shard.tmp").write_text("junk", encoding="utf-8")
+    (src / ".fuse_hidden0001").write_text("junk", encoding="utf-8")
+    (src / "sub" / ".tmp_nested").write_text("junk", encoding="utf-8")
+    (src / ".tmp_dir" / "inside.txt").write_text("junk", encoding="utf-8")
+
+    cmd = run_hf_job.build_copy_clean_dir_command(
+        src_dir="/tmp/src_merged",
+        dest_dir="/outputs/checkpoints/dst_bucket",
+    )
+    assert cmd[:2] == ["python", "-c"]
+    code = cmd[2]
+    compile(code, "<copy-clean>", "exec")
+
+    def _forbid_replace(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("os.replace must not be called when copying to FUSE")
+
+    monkeypatch.setattr(os, "replace", _forbid_replace)
+    patched = code.replace('"/tmp/src_merged"', repr(str(src))).replace(
+        '"/outputs/checkpoints/dst_bucket"', repr(str(dst))
+    )
+    exec(patched, {})
+
+    copied_rel = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*") if p.is_file())
+    assert copied_rel == ["config.json", "sub/nested.txt"]
+    assert (dst / "config.json").read_text(encoding="utf-8") == '{"ok": true}'
+    assert (dst / "sub" / "nested.txt").read_text(encoding="utf-8") == "hello"

@@ -63,6 +63,14 @@ FLAVOR_SPECS: dict[str, tuple[str, int]] = {
     "rtx-pro-6000x4": (HALO_BLACKWELL_IMAGE, 4),
     "rtx-pro-6000x8": (HALO_BLACKWELL_IMAGE, 8),
 }
+MERGE_EXTRA_FLAVORS: dict[str, tuple[str, int]] = {
+    "cpu-xl": (HALO_HOPPER_IMAGE, 1),
+    "cpu-performance": (HALO_HOPPER_IMAGE, 1),
+    "l4x1": (HALO_HOPPER_IMAGE, 1),
+    "l40sx1": (HALO_HOPPER_IMAGE, 1),
+    "a10g-large": (HALO_HOPPER_IMAGE, 1),
+    "a100-large": (HALO_HOPPER_IMAGE, 1),
+}
 
 DEFAULT_FLAVOR = "h200"
 DEFAULT_BUCKET = "johmaru/halo-runs"
@@ -83,6 +91,7 @@ DEFAULT_OFFLINE_GRPO_OUTPUT_NAME = "offline-grpo-gemma4-e4b-lora"
 DEFAULT_OFFLINE_GRPO_SMOKE_OUTPUT_NAME = "smoke-offline-grpo-gemma4-e4b"
 DEFAULT_OFFLINE_GRPO_MERGED_NAME = "offline-grpo-gemma4-e4b-merged"
 DEFAULT_OFFLINE_GRPO_HUB_MODEL_ID = "johmaru/gemma4-e4b-decompile-grpo-merged"
+DEFAULT_MERGE_ADAPTER_DIR = f"{BUCKET_MOUNT}/checkpoints/{DEFAULT_OFFLINE_GRPO_OUTPUT_NAME}"
 DEFAULT_SFT_MODEL = "johmaru/gemma4-e4b-decompile-sft-merged"
 DEFAULT_BASE_MODEL = "google/gemma-4-E4B-it"
 DEFAULT_EVAL_DATASET_REPO = "johmaru/gemma-decompile-eval"
@@ -122,6 +131,7 @@ VALID_MODES: tuple[str, ...] = (
     "collect_student_rollouts",
     "smoke_offline_grpo",
     "train_offline_grpo_e4b",
+    "merge_and_push",
 )
 VALID_VARIANTS: tuple[str, ...] = ("lora", "full")
 VALID_MERGE_DTYPES: tuple[str, ...] = ("bfloat16", "float16", "float32")
@@ -140,6 +150,7 @@ DEFAULT_TIMEOUTS: dict[str, str] = {
     "collect_student_rollouts": "2h",
     "smoke_offline_grpo": "30m",
     "train_offline_grpo_e4b": "4h",
+    "merge_and_push": "30m",
 }
 
 DEFAULT_CONTAINER_ENV: dict[str, str] = {
@@ -194,12 +205,17 @@ def validate_variant(variant: str) -> str:
     return variant
 
 
-def resolve_flavor_spec(flavor: str) -> tuple[str, int]:
+def resolve_flavor_spec(flavor: str, *, mode: str | None = None) -> tuple[str, int]:
     """Return ``(halo_image, nproc)`` for a supported Hugging Face Jobs hardware flavor."""
-    if flavor not in FLAVOR_SPECS:
-        valid = ", ".join(FLAVOR_SPECS)
-        raise ValueError(f"Unsupported HF Jobs flavor {flavor!r}; expected one of: {valid}")
-    return FLAVOR_SPECS[flavor]
+    if flavor in FLAVOR_SPECS:
+        return FLAVOR_SPECS[flavor]
+    if mode == "merge_and_push" and flavor in MERGE_EXTRA_FLAVORS:
+        return MERGE_EXTRA_FLAVORS[flavor]
+    valid_flavors = (
+        (*FLAVOR_SPECS, *MERGE_EXTRA_FLAVORS) if mode == "merge_and_push" else tuple(FLAVOR_SPECS)
+    )
+    valid = ", ".join(valid_flavors)
+    raise ValueError(f"Unsupported HF Jobs flavor {flavor!r}; expected one of: {valid}")
 
 
 def validate_branch(branch: str) -> str:
@@ -245,6 +261,13 @@ def validate_safe_name(name: str, *, label: str) -> str:
     if not _SAFE_NAME_RE.fullmatch(name) or ".." in name:
         raise ValueError(f"Invalid {label} {name!r}; use only alphanumerics, '.', '_' or '-'")
     return name
+
+
+def validate_container_path(path: str, *, label: str) -> str:
+    """Validate a clean absolute container path without parent traversal or whitespace."""
+    if not _SAFE_ABS_PATH_RE.fullmatch(path) or ".." in path.split("/"):
+        raise ValueError(f"Invalid {label} {path!r}; expected an absolute container path")
+    return path
 
 
 def validate_model_source(model: str, *, label: str) -> str:
@@ -562,6 +585,99 @@ def build_private_hub_push_command(
         f'repo_type="model", commit_message={msg_json}, ignore_patterns={ignore_json})'
     )
     return ["python", "-c", code, folder_path]
+
+
+def build_copy_clean_dir_command(*, src_dir: str, dest_dir: str) -> list[str]:
+    """Build an in-container command copying non-temp files from local POSIX dir to FUSE bucket.
+
+    Uses ``shutil.copyfile`` rather than ``os.replace`` / ``shutil.copy2`` so FUSE-mounted HF
+    Storage Buckets never fail with ``PermissionError`` on rename or metadata/xattr calls, and
+    skips temporary files matching ``HUB_UPLOAD_IGNORE_PATTERNS``.
+    """
+    validate_container_path(src_dir, label="src_dir")
+    validate_container_path(dest_dir, label="dest_dir")
+    src_json = json.dumps(src_dir)
+    dest_json = json.dumps(dest_dir)
+    ignore_json = json.dumps(list(HUB_UPLOAD_IGNORE_PATTERNS))
+    code = "\n".join(
+        [
+            "import fnmatch, shutil",
+            "from pathlib import Path",
+            f"src = Path({src_json})",
+            f"dst = Path({dest_json})",
+            f"pats = {ignore_json}",
+            'assert src.is_dir(), f"Source dir missing: {src}"',
+            "dst.mkdir(parents=True, exist_ok=True)",
+            "copied = 0",
+            'for p in sorted(src.rglob("*")):',
+            "    rel = p.relative_to(src).as_posix()",
+            '    parts = rel.split("/")',
+            "    if any(fnmatch.fnmatch(rel, pat) or any(fnmatch.fnmatch(part, pat) for part in parts) for pat in pats):",
+            "        continue",
+            "    target = dst / rel",
+            "    if p.is_dir():",
+            "        target.mkdir(parents=True, exist_ok=True)",
+            "        continue",
+            "    if p.is_file():",
+            "        target.parent.mkdir(parents=True, exist_ok=True)",
+            "        shutil.copyfile(p, target)",
+            "        copied += 1",
+            'print(f"Copied {copied} clean files from {src} -> {dst}", flush=True)',
+        ]
+    )
+    return ["python", "-c", code]
+
+
+def build_local_merge_and_export_lines(
+    *,
+    merged_name: str,
+    dtype: str = "bfloat16",
+    streaming: bool = True,
+    push_to_hub: bool = False,
+    hub_model_id: str | None = None,
+    commit_message: str = "Upload merged Gemma-4 E4B checkpoint from HF Jobs",
+    save_to_bucket: bool = False,
+) -> list[str]:
+    """Merge a LoRA checkpoint into local POSIX ``/tmp/<merged_name>``, then export and clean up.
+
+    Halo's ``merge_peft_adapters.py --streaming`` renames shard files via ``os.replace``, which
+    fails with ``PermissionError`` (errno 13) on FUSE-mounted HF Storage Buckets. Staging the
+    merge under local POSIX ``/tmp`` avoids FUSE renames and stray ``.tmp*`` files, uploads
+    directly from ``/tmp`` when ``push_to_hub`` is enabled, or copies clean non-temp files into
+    ``/outputs/checkpoints/<merged_name>`` without FUSE rename.
+    """
+    validate_safe_name(merged_name, label="merged_name")
+    local_merged_dir = f"/tmp/{merged_name}"
+    bucket_merged_dir = f"{BUCKET_MOUNT}/checkpoints/{merged_name}"
+    merge_cmd = build_merge_lora_command(
+        adapter_dir="__LATEST_CKPT__",
+        output_dir=local_merged_dir,
+        dtype=dtype,
+        streaming=streaming,
+    )
+    merge_line = shlex.join(merge_cmd).replace("__LATEST_CKPT__", '"${LATEST_CKPT}"')
+    lines: list[str] = [
+        f"rm -rf {shlex.quote(local_merged_dir)}",
+        merge_line,
+    ]
+    if push_to_hub and hub_model_id:
+        push_cmd = build_private_hub_push_command(
+            folder_path=local_merged_dir,
+            hub_model_id=hub_model_id,
+            commit_message=commit_message,
+        )
+        lines.append(shlex.join(push_cmd))
+    if not push_to_hub or save_to_bucket:
+        lines.append(
+            shlex.join(
+                build_copy_clean_dir_command(
+                    src_dir=local_merged_dir,
+                    dest_dir=bucket_merged_dir,
+                )
+            )
+        )
+    lines.append(f"rm -rf {shlex.quote(local_merged_dir)}")
+    return lines
 
 
 def build_vllm_bootstrap_commands() -> list[str]:
@@ -1246,6 +1362,9 @@ def build_container_script(
     merge_lora: bool = True,
     merged_name: str | None = None,
     merge_dtype: str = "bfloat16",
+    merge_streaming: bool = True,
+    adapter_dir: str = DEFAULT_MERGE_ADAPTER_DIR,
+    save_to_bucket: bool = False,
     report_to: str = "none",
     overwrite_output_dir: bool = False,
     push_to_hub: bool = False,
@@ -1274,7 +1393,34 @@ def build_container_script(
 ) -> str:
     """Build the POSIX bash script executed inside the HF Jobs Halo container."""
     validate_mode(mode)
-    _, nproc = resolve_flavor_spec(flavor)
+    _, nproc = resolve_flavor_spec(flavor, mode=mode)
+    if mode == "merge_and_push":
+        validate_container_path(adapter_dir, label="adapter_dir")
+        if push_to_hub and not hub_model_id:
+            raise ValueError("--push-to-hub requires --hub-model-id '<owner>/<name>'")
+        if hub_model_id and not push_to_hub:
+            raise ValueError("--hub-model-id requires --push-to-hub to confirm private Hub upload")
+        if hub_model_id:
+            validate_hub_repo_id(hub_model_id, label="hub_model_id")
+        resolved_merged_name = merged_name or DEFAULT_OFFLINE_GRPO_MERGED_NAME
+        validate_safe_name(resolved_merged_name, label="merged_name")
+        lines = [
+            f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
+            *build_git_sync_commands(repo_url=repo_url, branch=branch),
+            build_resolve_latest_checkpoint_line(adapter_dir),
+            'echo "Resolved adapter checkpoint: ${LATEST_CKPT}"',
+            *build_local_merge_and_export_lines(
+                merged_name=resolved_merged_name,
+                dtype=merge_dtype,
+                streaming=merge_streaming,
+                push_to_hub=push_to_hub,
+                hub_model_id=hub_model_id,
+                commit_message="Upload merged Gemma-4 E4B LoRA checkpoint from HF Jobs",
+                save_to_bucket=save_to_bucket,
+            ),
+        ]
+        return "\n".join(lines)
+
     if mode in VLLM_MODES:
         if push_to_hub or hub_model_id:
             raise ValueError(f"{mode} does not support pushing checkpoints to Hugging Face Hub")
@@ -1408,27 +1554,26 @@ def build_container_script(
         lines.append(build_resolve_latest_checkpoint_line(out_dir))
         lines.append('echo "Resolved latest Offline GRPO checkpoint: ${LATEST_CKPT}"')
 
-        upload_dir_shell_expr = '"${LATEST_CKPT}"'
         if merge_lora:
-            merged_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_merged_name}"
-            merge_cmd = build_merge_lora_command(
-                adapter_dir="__LATEST_CKPT__",
-                output_dir=merged_dir,
-                dtype=merge_dtype,
-                streaming=True,
+            lines.extend(
+                build_local_merge_and_export_lines(
+                    merged_name=resolved_merged_name,
+                    dtype=merge_dtype,
+                    streaming=True,
+                    push_to_hub=push_to_hub,
+                    hub_model_id=hub_model_id,
+                    commit_message="Upload Gemma-4 E4B Offline GRPO checkpoint from HF Jobs",
+                    save_to_bucket=save_to_bucket,
+                )
             )
-            merge_line = shlex.join(merge_cmd).replace("__LATEST_CKPT__", '"${LATEST_CKPT}"')
-            lines.append(merge_line)
-            upload_dir_shell_expr = shlex.quote(merged_dir)
-
-        if push_to_hub and hub_model_id:
+        elif push_to_hub and hub_model_id:
             commit_msg = "Upload Gemma-4 E4B Offline GRPO checkpoint from HF Jobs"
             push_cmd = build_private_hub_push_command(
                 folder_path="__UPLOAD_DIR__",
                 hub_model_id=hub_model_id,
                 commit_message=commit_msg,
             )
-            push_line = shlex.join(push_cmd).replace("__UPLOAD_DIR__", upload_dir_shell_expr)
+            push_line = shlex.join(push_cmd).replace("__UPLOAD_DIR__", '"${LATEST_CKPT}"')
             lines.append(push_line)
 
         return "\n".join(lines)
@@ -1498,26 +1643,26 @@ def build_container_script(
     lines.append(build_resolve_latest_checkpoint_line(out_dir))
     lines.append('echo "Resolved latest SFT checkpoint: ${LATEST_CKPT}"')
 
-    upload_dir_shell_expr = '"${LATEST_CKPT}"'
     if variant == "lora" and merge_lora:
-        merged_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_merged_name}"
-        merge_cmd = build_merge_lora_command(
-            adapter_dir="__LATEST_CKPT__",
-            output_dir=merged_dir,
-            dtype=merge_dtype,
+        lines.extend(
+            build_local_merge_and_export_lines(
+                merged_name=resolved_merged_name,
+                dtype=merge_dtype,
+                streaming=True,
+                push_to_hub=push_to_hub,
+                hub_model_id=hub_model_id,
+                commit_message=f"Upload Gemma-4 E4B SFT ({variant}) checkpoint from HF Jobs",
+                save_to_bucket=save_to_bucket,
+            )
         )
-        merge_line = shlex.join(merge_cmd).replace("__LATEST_CKPT__", '"${LATEST_CKPT}"')
-        lines.append(merge_line)
-        upload_dir_shell_expr = shlex.quote(merged_dir)
-
-    if push_to_hub and hub_model_id:
+    elif push_to_hub and hub_model_id:
         commit_msg = f"Upload Gemma-4 E4B SFT ({variant}) checkpoint from HF Jobs"
         push_cmd = build_private_hub_push_command(
             folder_path="__UPLOAD_DIR__",
             hub_model_id=hub_model_id,
             commit_message=commit_msg,
         )
-        push_line = shlex.join(push_cmd).replace("__UPLOAD_DIR__", upload_dir_shell_expr)
+        push_line = shlex.join(push_cmd).replace("__UPLOAD_DIR__", '"${LATEST_CKPT}"')
         lines.append(push_line)
 
     return "\n".join(lines)
@@ -1539,6 +1684,9 @@ def build_hf_job_command(
     merge_lora: bool = True,
     merged_name: str | None = None,
     merge_dtype: str = "bfloat16",
+    merge_streaming: bool = True,
+    adapter_dir: str = DEFAULT_MERGE_ADAPTER_DIR,
+    save_to_bucket: bool = False,
     report_to: str = "none",
     overwrite_output_dir: bool = False,
     push_to_hub: bool = False,
@@ -1570,11 +1718,16 @@ def build_hf_job_command(
 ) -> list[str]:
     """Build the full ``hf jobs run`` argv list for launching an E4B job on Hugging Face Jobs."""
     validate_mode(mode)
-    train_image, _ = resolve_flavor_spec(flavor)
+    train_image, _ = resolve_flavor_spec(flavor, mode=mode)
     validate_hub_repo_id(bucket, label="bucket")
     resolved_timeout = validate_timeout(timeout or DEFAULT_TIMEOUTS[mode])
 
-    if mode in VLLM_MODES:
+    if mode == "merge_and_push":
+        image = train_image
+        container_env = DEFAULT_CONTAINER_ENV
+        clean_report_to = "none"
+        default_name = f"halo-e4b-merge-{flavor}"
+    elif mode in VLLM_MODES:
         image = HALO_VLLM_IMAGE
         container_env = VLLM_CONTAINER_ENV
         clean_report_to = "none"
@@ -1617,6 +1770,9 @@ def build_hf_job_command(
         merge_lora=merge_lora,
         merged_name=merged_name,
         merge_dtype=merge_dtype,
+        merge_streaming=merge_streaming,
+        adapter_dir=adapter_dir,
+        save_to_bucket=save_to_bucket,
         report_to=clean_report_to,
         overwrite_output_dir=overwrite_output_dir,
         push_to_hub=push_to_hub,
@@ -1709,13 +1865,17 @@ def run_hf_job(
     return int(proc.returncode)
 
 
-def _add_common_job_arguments(parser: argparse.ArgumentParser) -> None:
+def _add_common_job_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    flavor_choices: Sequence[str] = tuple(FLAVOR_SPECS),
+) -> None:
     """Register HF Jobs arguments shared across all subcommands."""
     parser.add_argument(
         "--flavor",
-        choices=tuple(FLAVOR_SPECS),
+        choices=tuple(flavor_choices),
         default=DEFAULT_FLAVOR,
-        help=f"HF Jobs GPU flavor (default: {DEFAULT_FLAVOR}).",
+        help=f"HF Jobs hardware flavor (default: {DEFAULT_FLAVOR}).",
     )
     parser.add_argument(
         "--bucket",
@@ -2106,6 +2266,66 @@ def build_parser() -> argparse.ArgumentParser:
             f"(required with --push-to-hub, e.g. {DEFAULT_OFFLINE_GRPO_HUB_MODEL_ID})."
         ),
     )
+
+    merge_parser = subparsers.add_parser(
+        "merge_and_push",
+        help=(
+            "Merge an existing PEFT LoRA checkpoint in local POSIX /tmp (avoiding FUSE os.replace "
+            "errors) and optionally upload privately to Hugging Face Hub."
+        ),
+    )
+    _add_common_job_arguments(
+        merge_parser,
+        flavor_choices=(*FLAVOR_SPECS, *MERGE_EXTRA_FLAVORS),
+    )
+    merge_parser.add_argument(
+        "--adapter-dir",
+        default=DEFAULT_MERGE_ADAPTER_DIR,
+        help=(
+            "Container path to a PEFT checkpoint directory or parent directory containing "
+            f"checkpoint-<N> subdirs (default: {DEFAULT_MERGE_ADAPTER_DIR})."
+        ),
+    )
+    merge_parser.add_argument(
+        "--merged-name",
+        default=DEFAULT_OFFLINE_GRPO_MERGED_NAME,
+        help=(
+            "Merged directory name under /tmp (and /outputs/checkpoints/ when not pushing to Hub) "
+            f"(default: {DEFAULT_OFFLINE_GRPO_MERGED_NAME})."
+        ),
+    )
+    merge_parser.add_argument(
+        "--dtype",
+        dest="merge_dtype",
+        choices=VALID_MERGE_DTYPES,
+        default="bfloat16",
+        help="Merged checkpoint tensor dtype (default: bfloat16).",
+    )
+    merge_parser.add_argument(
+        "--streaming",
+        dest="merge_streaming",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use Halo shard-by-shard streaming LoRA merge (default: True).",
+    )
+    merge_parser.add_argument(
+        "--push-to-hub",
+        action="store_true",
+        help="Upload the merged checkpoint from /tmp to a PRIVATE Hugging Face Hub model repository.",
+    )
+    merge_parser.add_argument(
+        "--hub-model-id",
+        default=None,
+        help=(
+            "Target private Hub model repo '<owner>/<name>' "
+            f"(required with --push-to-hub, e.g. {DEFAULT_OFFLINE_GRPO_HUB_MODEL_ID})."
+        ),
+    )
+    merge_parser.add_argument(
+        "--save-to-bucket",
+        action="store_true",
+        help="Also copy clean non-temp merged files into /outputs/checkpoints/<merged_name> when pushing to Hub.",
+    )
     return parser
 
 
@@ -2129,6 +2349,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             merge_lora=getattr(args, "merge_lora", True),
             merged_name=getattr(args, "merged_name", None),
             merge_dtype=getattr(args, "merge_dtype", "bfloat16"),
+            merge_streaming=getattr(args, "merge_streaming", True),
+            adapter_dir=getattr(args, "adapter_dir", DEFAULT_MERGE_ADAPTER_DIR),
+            save_to_bucket=getattr(args, "save_to_bucket", False),
             report_to=getattr(args, "report_to", "none"),
             overwrite_output_dir=getattr(args, "overwrite_output_dir", False),
             push_to_hub=getattr(args, "push_to_hub", False),
