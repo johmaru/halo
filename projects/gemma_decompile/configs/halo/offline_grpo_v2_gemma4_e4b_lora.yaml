@@ -1,0 +1,68 @@
+# Verified Hybrid Decompilation — Offline GRPO v2 LoRA (Gemma-4 E4B-it, Dense, Thinking OFF)
+# Base-anchored pure on-policy Offline GRPO v2 with strict pass-gated rewards ({1.00, 0.95, 0.05, 0.00}),
+# sign-pure zero-sum z_norm advantages, and bounded negative-tail log-prob clipping ([-0.5, -1.8]).
+# Launch: halo launch grpo/offline projects/gemma_decompile/configs/halo/offline_grpo_v2_gemma4_e4b_lora.yaml
+# (or: torchrun --nproc_per_node=<GPUS> scripts/training/grpo/offline.py projects/gemma_decompile/configs/halo/offline_grpo_v2_gemma4_e4b_lora.yaml)
+
+# --- Model ---
+model_name_or_path: google/gemma-4-E4B-it
+attn_implementation: sdpa
+
+# --- Dataset (pre-split strictly by func_id; never set test_size here) ---
+dataset: johmaru/gemma-decompile-halo:offline_grpo_v2
+
+# --- Offline GRPO v2 Hyperparameters ---
+use_chunked_grpo_logprobs: true
+loss_type: dapo
+advantage_method: z_norm
+best_completion_emphasis: 0.0
+kl_beta: 0.05
+initial_min_log_prob: -0.5
+min_log_prob: -1.8
+drop_degenerate_groups: true
+
+# --- Sequence Lengths ---
+max_prompt_length: 14336
+max_completion_length: 8256
+
+# --- PEFT (LoRA, lm_head excluded for chunked GRPO logprobs) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+learning_rate: 1.5e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/offline-grpo-v2-gemma4-e4b-lora
+save_steps: 100
+eval_strategy: steps
+eval_steps: 100
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging & Data ---
+logging_steps: 1
+logging_first_step: true
+report_to: "none"
+generate_eval_examples: false
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

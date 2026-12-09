@@ -32,6 +32,99 @@ from .leak_gate import (
 
 _C_FENCE_BLOCK_RE = re.compile(r"```c[ \t]*\r?\n(.*?)```", re.DOTALL)
 DEFAULT_MAX_PROMPT_CHARS = 24000
+DEFAULT_OFFLINE_GRPO_NAME = "offline_grpo"
+VALID_REWARD_PROFILES: tuple[str, ...] = ("default", "strict_pass_gated")
+STRICT_PASS_REWARD_THRESHOLD = 0.95
+STRICT_FAIL_REWARD_CEILING = 0.05
+_SIGN_PURITY_EPS = 1e-9
+_SAFE_OFFLINE_GRPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def validate_offline_grpo_name(name: str) -> str:
+    """Validate an Offline GRPO output prefix (e.g. ``offline_grpo`` or ``offline_grpo_v2``)."""
+    if not _SAFE_OFFLINE_GRPO_NAME_RE.fullmatch(name):
+        raise ValueError(
+            f"Invalid offline_grpo_name {name!r}; use only alphanumerics, '_' or '-' "
+            "(starting with an alphanumeric)"
+        )
+    return name
+
+
+def compute_strict_pass_gated_reward(rec: Mapping[str, Any]) -> float:
+    """Compute strict pass-gated Offline GRPO reward in ``{1.00, 0.95, 0.05, 0.00}``.
+
+    Tiers:
+    - ``1.00``: not truncated, compiled, ``status == "ok"``, ``total_cases > 0``,
+      ``passed_cases == total_cases``, ``warning_count == 0``, and zero
+      ``ghidra_artifacts`` / ``safety_violations`` / ``compliance_violations``.
+    - ``0.95``: passed all tests cleanly (``status == "ok"``, ``compiled``, not truncated,
+      no ``safety_violations``) but with warnings or cleanliness issues.
+    - ``0.05``: not truncated, compiled, ``status == "ok"``, no ``safety_violations``,
+      ``total_cases > 0``, and ``passed_cases < total_cases``.
+    - ``0.00``: all other failures (compile error, crash, timeout, safety violation,
+      harness error, format error, truncation / ``finish_reason == "length"``, API error).
+    """
+    if rec.get("api_error"):
+        return 0.0
+    finish_reason = str(rec.get("finish_reason") or "").strip().lower()
+    if bool(rec.get("truncated")) or finish_reason == "length":
+        return 0.0
+    if bool(rec.get("safety_violations")):
+        return 0.0
+    if not bool(rec.get("compiled")):
+        return 0.0
+    status = str(rec.get("status") or "").strip().lower()
+    if status != "ok":
+        return 0.0
+    total_cases = int(rec.get("total_cases") or 0)
+    passed_cases = int(rec.get("passed_cases") or 0)
+    if total_cases <= 0:
+        return 0.0
+    if passed_cases == total_cases:
+        warning_count = int(rec.get("warning_count") or 0)
+        is_clean = (
+            warning_count == 0
+            and not bool(rec.get("ghidra_artifacts"))
+            and not bool(rec.get("compliance_violations"))
+        )
+        return 1.0 if is_clean else 0.95
+    if 0 <= passed_cases < total_cases:
+        return 0.05
+    return 0.0
+
+
+def assert_strict_pass_gated_sign_purity(
+    rewards: Sequence[float],
+    *,
+    func_id: str = "",
+    opt_level: str = "",
+) -> None:
+    """Mechanically assert sign purity: every pass ``> mean`` and every fail ``< mean``."""
+    label = f"({func_id}, {opt_level})" if func_id or opt_level else "group"
+    if len(rewards) < 2:
+        raise AssertionError(f"Sign-purity failure for {label}: group size {len(rewards)} < 2")
+    pass_rewards = [float(r) for r in rewards if float(r) >= STRICT_PASS_REWARD_THRESHOLD]
+    fail_rewards = [float(r) for r in rewards if float(r) <= STRICT_FAIL_REWARD_CEILING]
+    if len(pass_rewards) + len(fail_rewards) != len(rewards):
+        raise AssertionError(
+            f"Sign-purity failure for {label}: rewards outside gated bands "
+            f"{{<=0.05, >=0.95}}: {list(rewards)}"
+        )
+    if not pass_rewards or not fail_rewards:
+        raise AssertionError(
+            f"Sign-purity failure for {label}: expected 1 <= num_pass <= K-1, got {list(rewards)}"
+        )
+    mean = sum(float(r) for r in rewards) / len(rewards)
+    if not all(r > mean + _SIGN_PURITY_EPS for r in pass_rewards):
+        raise AssertionError(
+            f"Sign-purity failure for {label}: passing reward <= group mean ({mean:.6f}) "
+            f"in {list(rewards)}"
+        )
+    if not all(r < mean - _SIGN_PURITY_EPS for r in fail_rewards):
+        raise AssertionError(
+            f"Sign-purity failure for {label}: failing reward >= group mean ({mean:.6f}) "
+            f"in {list(rewards)}"
+        )
 
 
 def _atomic_write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
@@ -359,6 +452,7 @@ def _render_summary_markdown(summary: dict[str, Any]) -> str:
             "",
             "## Offline GRPO Dataset",
             "",
+            f"- Output Name / Reward Profile: `{off.get('offline_grpo_name', DEFAULT_OFFLINE_GRPO_NAME)}` / `{off.get('reward_profile', 'default')}`",
             f"- Group Size `K`: `{off['group_size']}`",
             (
                 f"- Rows (Groups): train=`{off['train_rows']}`, "
@@ -402,6 +496,8 @@ def build_halo_datasets(
     require_perfect: bool | None = None,
     preserve_raw_response: bool = False,
     only_offline_grpo: bool = False,
+    reward_profile: str = "default",
+    offline_grpo_name: str = DEFAULT_OFFLINE_GRPO_NAME,
     max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
     export_hf_datasets: bool = True,
     require_hf_datasets: bool = False,
@@ -417,6 +513,11 @@ def build_halo_datasets(
         raise ValueError(f"group_size must be >= 2, got {group_size}")
     if max_prompt_chars < 0:
         raise ValueError(f"max_prompt_chars must be >= 0, got {max_prompt_chars}")
+    if reward_profile not in VALID_REWARD_PROFILES:
+        raise ValueError(
+            f"Unsupported reward_profile {reward_profile!r}; expected one of {VALID_REWARD_PROFILES}"
+        )
+    resolved_offline_name = validate_offline_grpo_name(offline_grpo_name)
 
     effective_require_perfect = anchor_teacher if require_perfect is None else bool(require_perfect)
 
@@ -558,6 +659,10 @@ def build_halo_datasets(
     off_drop_insuff = 0
     off_drop_no_anchor = 0
     off_drop_zero_var = 0
+    off_drop_all_pass = 0
+    off_drop_all_fail = 0
+    off_reward_tier_counts: dict[str, int] = defaultdict(int)
+    off_pass_count_histogram: dict[str, int] = defaultdict(int)
     off_spreads: list[float] = []
     off_max_prompt_chars_kept = 0
 
@@ -661,15 +766,21 @@ def build_halo_datasets(
                     preserve_raw_response=preserve_raw_response,
                 )
                 completions.append([{"role": "assistant", "content": comp_text}])
-                rewards.append(float(rec["reward"]))
+                sample_reward = (
+                    compute_strict_pass_gated_reward(rec)
+                    if reward_profile == "strict_pass_gated"
+                    else float(rec["reward"])
+                )
+                rewards.append(sample_reward)
                 if rec.get("model"):
                     s_models_in_group.append(str(rec["model"]))
 
             anchor_injected = False
             replaced_idx = -1
             t_model = primary_teacher_model
-            if max(rewards) < 1.0:
-                if anchor_teacher and teacher_best is not None:
+            if reward_profile == "strict_pass_gated":
+                num_pass = sum(1 for r in rewards if r >= STRICT_PASS_REWARD_THRESHOLD)
+                if num_pass == 0 and anchor_teacher and teacher_best is not None:
                     fenced_c, t_model = teacher_best
                     replace_idx = min(range(group_size), key=lambda i: (rewards[i], i))
                     completions[replace_idx] = [{"role": "assistant", "content": fenced_c}]
@@ -677,17 +788,41 @@ def build_halo_datasets(
                     anchor_injected = True
                     replaced_idx = replace_idx
                     off_anchored_cnt += 1
-                elif effective_require_perfect:
-                    off_drop_no_anchor += 1
+                    num_pass = sum(1 for r in rewards if r >= STRICT_PASS_REWARD_THRESHOLD)
+
+                if num_pass == 0:
+                    off_drop_all_fail += 1
+                    continue
+                if num_pass >= len(rewards):
+                    off_drop_all_pass += 1
                     continue
 
-            spread = max(rewards) - min(rewards)
-            if len(completions) < 2 or spread <= 1e-6:
-                off_drop_zero_var += 1
-                continue
+                assert_strict_pass_gated_sign_purity(rewards, func_id=fid, opt_level=opt)
+                spread = max(rewards) - min(rewards)
+                off_pass_count_histogram[str(num_pass)] += 1
+                for r in rewards:
+                    off_reward_tier_counts[f"{r:.2f}"] += 1
+            else:
+                if max(rewards) < 1.0:
+                    if anchor_teacher and teacher_best is not None:
+                        fenced_c, t_model = teacher_best
+                        replace_idx = min(range(group_size), key=lambda i: (rewards[i], i))
+                        completions[replace_idx] = [{"role": "assistant", "content": fenced_c}]
+                        rewards[replace_idx] = 1.0
+                        anchor_injected = True
+                        replaced_idx = replace_idx
+                        off_anchored_cnt += 1
+                    elif effective_require_perfect:
+                        off_drop_no_anchor += 1
+                        continue
 
-            if max(rewards) < 1.0:
-                off_partial_credit_cnt += 1
+                spread = max(rewards) - min(rewards)
+                if len(completions) < 2 or spread <= 1e-6:
+                    off_drop_zero_var += 1
+                    continue
+
+                if max(rewards) < 1.0:
+                    off_partial_credit_cnt += 1
             off_spreads.append(spread)
             off_max_prompt_chars_kept = max(off_max_prompt_chars_kept, prompt_chars)
             fallback_t_model = str(task.get("teacher_model") or primary_teacher_model)
@@ -716,8 +851,8 @@ def build_halo_datasets(
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    _atomic_write_jsonl(output_dir / "offline_grpo_train.jsonl", offline_train)
-    _atomic_write_jsonl(output_dir / "offline_grpo_val.jsonl", offline_val)
+    _atomic_write_jsonl(output_dir / f"{resolved_offline_name}_train.jsonl", offline_train)
+    _atomic_write_jsonl(output_dir / f"{resolved_offline_name}_val.jsonl", offline_val)
 
     hf_saved: dict[str, bool] = {}
     if not only_offline_grpo:
@@ -744,10 +879,11 @@ def build_halo_datasets(
             )
 
     if export_hf_datasets:
-        hf_saved["offline_grpo_dataset"] = _save_hf_dataset_dict(
+        offline_ds_key = f"{resolved_offline_name}_dataset"
+        hf_saved[offline_ds_key] = _save_hf_dataset_dict(
             offline_train,
             offline_val,
-            output_dir / "offline_grpo_dataset",
+            output_dir / offline_ds_key,
             required=require_hf_datasets,
         )
 
@@ -755,6 +891,9 @@ def build_halo_datasets(
     active_train_funcs = len(train_ids & task_fids)
     active_val_funcs = len(val_ids & task_fids)
     offline_grpo_stats: dict[str, Any] = {
+        "offline_grpo_name": resolved_offline_name,
+        "reward_profile": reward_profile,
+        "sign_purity_verified": reward_profile == "strict_pass_gated",
         "group_size": group_size,
         "anchor_teacher": anchor_teacher,
         "require_perfect": effective_require_perfect,
@@ -770,6 +909,12 @@ def build_halo_datasets(
         "dropped_insufficient_samples": off_drop_insuff,
         "dropped_no_perfect_anchor": off_drop_no_anchor,
         "dropped_zero_variance": off_drop_zero_var,
+        "dropped_all_pass": off_drop_all_pass,
+        "dropped_all_fail": off_drop_all_fail,
+        "reward_tier_counts": dict(sorted(off_reward_tier_counts.items())),
+        "pass_count_histogram": dict(
+            sorted(off_pass_count_histogram.items(), key=lambda kv: int(kv[0]))
+        ),
         "mean_reward_spread": (sum(off_spreads) / len(off_spreads)) if off_spreads else 0.0,
     }
 
@@ -777,6 +922,8 @@ def build_halo_datasets(
         offline_summary: dict[str, Any] = {
             "open_weight_policy": "permissive_open_weight_only",
             "only_offline_grpo": True,
+            "offline_grpo_name": resolved_offline_name,
+            "reward_profile": reward_profile,
             "teacher_model": primary_teacher_model,
             "student_model": primary_student_model,
             "holdout_functions_checked": gate.total_holdout_functions,
@@ -791,7 +938,7 @@ def build_halo_datasets(
             "offline_grpo": offline_grpo_stats,
             "hf_datasets_exported": hf_saved,
         }
-        _atomic_write_json(output_dir / "offline_grpo_summary.json", offline_summary)
+        _atomic_write_json(output_dir / f"{resolved_offline_name}_summary.json", offline_summary)
         return offline_summary
 
     sft_total = len(sft_train) + len(sft_val)
@@ -954,8 +1101,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--only-offline-grpo",
         action="store_true",
         help=(
-            "Build ONLY offline_grpo_{train,val}.jsonl, offline_grpo_dataset/, and "
-            "offline_grpo_summary.json without overwriting SFT, Env GRPO, or split_manifest."
+            "Build ONLY <offline-grpo-name>_{train,val}.jsonl, <offline-grpo-name>_dataset/, and "
+            "<offline-grpo-name>_summary.json without overwriting SFT, Env GRPO, or split_manifest."
+        ),
+    )
+    parser.add_argument(
+        "--reward-profile",
+        choices=VALID_REWARD_PROFILES,
+        default="default",
+        help=(
+            "Offline GRPO reward computation profile: 'default' uses stored rollout rewards; "
+            "'strict_pass_gated' computes gated {1.00, 0.95, 0.05, 0.00} rewards, keeps only "
+            "1 <= num_pass <= K-1 groups, and enforces sign purity."
+        ),
+    )
+    parser.add_argument(
+        "--offline-grpo-name",
+        default=DEFAULT_OFFLINE_GRPO_NAME,
+        help=(
+            "Output file/directory prefix for Offline GRPO artifacts "
+            f"(default: {DEFAULT_OFFLINE_GRPO_NAME}, e.g. offline_grpo_v2)."
         ),
     )
     parser.add_argument(
@@ -1004,6 +1169,8 @@ def main(argv: list[str] | None = None) -> int:
         require_perfect=args.require_perfect,
         preserve_raw_response=args.preserve_raw_response,
         only_offline_grpo=args.only_offline_grpo,
+        reward_profile=args.reward_profile,
+        offline_grpo_name=args.offline_grpo_name,
         max_prompt_chars=args.max_prompt_chars,
         export_hf_datasets=args.export_hf_datasets,
         require_hf_datasets=args.require_hf_datasets,
@@ -1014,12 +1181,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.only_offline_grpo:
         off = summary["offline_grpo"]
         print(  # noqa: T201
-            f"Built Offline GRPO dataset in {args.output_dir}: "
+            f"Built Offline GRPO dataset ({off['offline_grpo_name']}, "
+            f"profile={off['reward_profile']}) in {args.output_dir}: "
             f"train={off['train_rows']} val={off['val_rows']} total={off['total_rows']} "
             f"(partial_credit={off['partial_credit_groups']}, "
             f"anchored={off['anchored_groups']}, "
             f"dropped_prompt_len={off['dropped_max_prompt_chars']}, "
-            f"dropped_zero_var={off['dropped_zero_variance']})"
+            f"dropped_zero_var={off['dropped_zero_variance']}, "
+            f"dropped_all_pass={off['dropped_all_pass']}, "
+            f"dropped_all_fail={off['dropped_all_fail']})"
         )
     else:
         print(  # noqa: T201

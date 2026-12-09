@@ -21,7 +21,7 @@ import yaml
 
 DEFAULT_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 DEFAULT_EVAL_REPO = "johmaru/gemma-decompile-eval"
-VALID_TRAIN_CONFIGS: tuple[str, ...] = ("sft", "env_grpo", "offline_grpo")
+VALID_TRAIN_CONFIGS: tuple[str, ...] = ("sft", "env_grpo", "offline_grpo", "offline_grpo_v2")
 
 
 def load_jsonl_rows(path: Path) -> list[dict[str, Any]]:
@@ -133,8 +133,11 @@ Verified C11 decompilation post-training datasets for **Gemma 4** (`google/gemma
 # Stage-1 SFT
 dataset: {repo_id}:sft
 
-# Stage-2 Offline GRPO (added after Student K=6 rollout collection)
+# Stage-2 Offline GRPO v1 (dense reward)
 dataset: {repo_id}:offline_grpo
+
+# Stage-2 Offline GRPO v2 (strict pass-gated reward)
+dataset: {repo_id}:offline_grpo_v2
 
 # Stage-2 Environmental GRPO
 dataset: {repo_id}:env_grpo
@@ -223,6 +226,7 @@ def upload_train_datasets(
     repo_id: str,
     configs: Sequence[str],
     offline_grpo_dir: Path | None = None,
+    offline_grpo_v2_dir: Path | None = None,
     private: bool = True,
     dry_run: bool = False,
 ) -> dict[str, dict[str, int]]:
@@ -234,6 +238,9 @@ def upload_train_datasets(
         "sft": data_root / "train" / "sft_dataset",
         "env_grpo": data_root / "train" / "env_grpo_dataset",
         "offline_grpo": offline_grpo_dir or (data_root / "train" / "offline_grpo_dataset"),
+        "offline_grpo_v2": (
+            offline_grpo_v2_dir or (data_root / "train" / "offline_grpo_v2_dataset")
+        ),
     }
 
     loaded: dict[str, Any] = {}
@@ -358,13 +365,22 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         choices=VALID_TRAIN_CONFIGS,
         default=["sft", "env_grpo"],
-        help="Training configs to upload (default: sft env_grpo; pass offline_grpo after K=6 rollouts).",
+        help=(
+            "Training configs to upload (default: sft env_grpo; pass offline_grpo or "
+            "offline_grpo_v2 after K=6 rollouts)."
+        ),
     )
     parser.add_argument(
         "--offline-grpo-dir",
         type=Path,
         default=None,
         help="Optional explicit path to offline_grpo_dataset DatasetDict.",
+    )
+    parser.add_argument(
+        "--offline-grpo-v2-dir",
+        type=Path,
+        default=None,
+        help="Optional explicit path to offline_grpo_v2_dataset DatasetDict.",
     )
     parser.add_argument("--skip-train", action="store_true", help="Skip uploading training configs.")
     parser.add_argument("--skip-eval", action="store_true", help="Skip uploading eval configs.")
@@ -392,6 +408,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_id=args.train_repo,
             configs=args.train_configs,
             offline_grpo_dir=args.offline_grpo_dir,
+            offline_grpo_v2_dir=args.offline_grpo_v2_dir,
             private=private,
             dry_run=args.dry_run,
         )

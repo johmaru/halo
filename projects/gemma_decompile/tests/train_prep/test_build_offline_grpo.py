@@ -13,7 +13,9 @@ from prompts.decompile import SYSTEM_PROMPT, build_user_prompt
 from scripts.eval_baseline.evaluate import load_jsonl_dataset
 from scripts.offline_prep.hard_holdout_seeds import HARD_HOLDOUT_FUNCTIONS
 from scripts.train_prep.build_halo_datasets import (
+    assert_strict_pass_gated_sign_purity,
     build_halo_datasets,
+    compute_strict_pass_gated_reward,
     load_split_manifest,
     main,
 )
@@ -761,3 +763,249 @@ def test_split_manifest_pinning_validation_and_holdout_leak_gate(tmp_path: Path)
             only_offline_grpo=True,
             export_hf_datasets=False,
         )
+
+
+def test_strict_pass_gated_reward_all_four_tiers_and_failure_modes() -> None:
+    base_pass: dict[str, Any] = {
+        "finish_reason": "stop",
+        "truncated": False,
+        "compiled": True,
+        "status": "ok",
+        "passed_cases": 6,
+        "total_cases": 6,
+        "warning_count": 0,
+        "ghidra_artifacts": [],
+        "safety_violations": [],
+        "compliance_violations": [],
+        "api_error": "",
+    }
+    # Tier 1.00: perfect clean pass
+    assert compute_strict_pass_gated_reward(base_pass) == pytest.approx(1.00)
+
+    # Tier 0.95: passed all tests, but warning_count > 0 or ghidra/compliance issue
+    assert compute_strict_pass_gated_reward({**base_pass, "warning_count": 2}) == pytest.approx(0.95)
+    assert compute_strict_pass_gated_reward(
+        {**base_pass, "ghidra_artifacts": ["undefined4"]}
+    ) == pytest.approx(0.95)
+    assert compute_strict_pass_gated_reward(
+        {**base_pass, "compliance_violations": ["used long"]}
+    ) == pytest.approx(0.95)
+
+    # Tier 0.05: compiled & status == "ok", failed >= 1 test case (including 0/6 or 5/6)
+    assert compute_strict_pass_gated_reward({**base_pass, "passed_cases": 5}) == pytest.approx(0.05)
+    assert compute_strict_pass_gated_reward(
+        {**base_pass, "passed_cases": 0, "warning_count": 3}
+    ) == pytest.approx(0.05)
+
+    # Tier 0.00: all other hard failures
+    for bad_fields in (
+        {"status": "compile_failed", "compiled": False, "passed_cases": 0},
+        {"status": "runtime_crash", "passed_cases": 0},
+        {"status": "runtime_timeout", "passed_cases": 0},
+        {"status": "safety_violation", "compiled": False, "safety_violations": ["system"]},
+        {"safety_violations": ["system"]},
+        {"status": "harness_error", "passed_cases": 0},
+        {"status": "format_error", "compiled": False, "passed_cases": 0},
+        {"finish_reason": "length"},
+        {"truncated": True},
+        {"api_error": "timeout"},
+        {"compiled": False},
+        {"total_cases": 0, "passed_cases": 0},
+    ):
+        assert compute_strict_pass_gated_reward({**base_pass, **bad_fields}) == pytest.approx(0.00)
+
+
+def test_strict_pass_gated_sign_purity_boundaries_and_failure_detection() -> None:
+    # All valid K=6 boundary cases must pass sign purity mechanically.
+    valid_groups = (
+        [0.95, 0.05, 0.05, 0.05, 0.05, 0.05],
+        [0.95, 0.05, 0.05, 0.00, 0.00, 0.00],
+        [1.00, 0.05, 0.05, 0.05, 0.00, 0.00],
+        [1.00, 1.00, 1.00, 1.00, 0.95, 0.05],
+        [1.00, 0.95, 0.95, 0.95, 0.95, 0.05],
+        [1.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+        [1.00, 1.00, 1.00, 1.00, 1.00, 0.00],
+    )
+    for grp in valid_groups:
+        assert_strict_pass_gated_sign_purity(grp, func_id="f_ok", opt_level="O3")
+
+    # Failing boundary cases must fail loudly with AssertionError.
+    with pytest.raises(AssertionError, match="passing reward <= group mean"):
+        # K=20: 18*1.00 + 0.95 + 0.05 = 19.00 -> mean = 0.95, so 0.95 is NOT > mean!
+        assert_strict_pass_gated_sign_purity([1.00] * 18 + [0.95, 0.05])
+    with pytest.raises(AssertionError, match="expected 1 <= num_pass <= K-1"):
+        assert_strict_pass_gated_sign_purity([1.00, 1.00, 1.00, 0.95, 0.95, 0.95])
+    with pytest.raises(AssertionError, match="expected 1 <= num_pass <= K-1"):
+        assert_strict_pass_gated_sign_purity([0.05, 0.05, 0.05, 0.00, 0.00, 0.00])
+    with pytest.raises(AssertionError, match="outside gated bands"):
+        assert_strict_pass_gated_sign_purity([1.00, 0.85, 0.40, 0.00, 0.00, 0.00])
+
+
+def test_strict_pass_gated_group_filtering_and_v2_non_overwrite_isolation(tmp_path: Path) -> None:
+    def _rec(
+        fid: str,
+        sym: str,
+        idx: int,
+        *,
+        status: str = "ok",
+        compiled: bool = True,
+        passed: int = 4,
+        total: int = 4,
+        warnings: int = 0,
+        finish_reason: str = "stop",
+        raw_reward: float = 0.85,
+    ) -> dict[str, Any]:
+        return {
+            **_make_student_rollout(
+                func_id=fid,
+                opt_level="O3",
+                sample_index=idx,
+                reward=raw_reward,
+                symbol=sym,
+                finish_reason=finish_reason,
+            ),
+            "status": status,
+            "compiled": compiled,
+            "passed_cases": passed,
+            "total_cases": total,
+            "warning_count": warnings,
+            "compliance_violations": [],
+        }
+
+    tasks = [
+        _make_env_grpo_task(func_id="tr_v2_keep_1", symbol="tr_v2_keep_one"),
+        _make_env_grpo_task(func_id="tr_v2_keep_5", symbol="tr_v2_keep_five"),
+        _make_env_grpo_task(func_id="tr_v2_drop_all_pass", symbol="tr_v2_all_pass"),
+        _make_env_grpo_task(func_id="tr_v2_drop_all_fail", symbol="tr_v2_all_fail"),
+        _make_env_grpo_task(func_id="tr_v2_val_keep", symbol="tr_v2_val_fn"),
+    ]
+    tasks_path = tmp_path / "env_tasks.jsonl"
+    _write_jsonl(tasks_path, tasks)
+
+    rollouts: list[dict[str, Any]] = [
+        # 1 pass (0.95) + 5 compiled fails (0.05) -> KEPT
+        _rec("tr_v2_keep_1", "tr_v2_keep_one", 0, passed=4, total=4, warnings=1),
+        *(_rec("tr_v2_keep_1", "tr_v2_keep_one", i, passed=3, total=4) for i in range(1, 6)),
+        # 4 perfect (1.00) + 1 warn-pass (0.95) + 1 compiled fail (0.05) -> KEPT
+        *(_rec("tr_v2_keep_5", "tr_v2_keep_five", i, passed=4, total=4) for i in range(4)),
+        _rec("tr_v2_keep_5", "tr_v2_keep_five", 4, passed=4, total=4, warnings=1),
+        _rec("tr_v2_keep_5", "tr_v2_keep_five", 5, passed=2, total=4),
+        # 6 passes (mix of 1.00 and 0.95, nonzero variance in v1!) -> DROPPED in strict_pass_gated
+        *(_rec("tr_v2_drop_all_pass", "tr_v2_all_pass", i, passed=4, total=4) for i in range(4)),
+        *(
+            _rec("tr_v2_drop_all_pass", "tr_v2_all_pass", i, passed=4, total=4, warnings=2)
+            for i in range(4, 6)
+        ),
+        # 0 passes (mix of 0.05 compiled-fail and 0.00 crash/trunc) -> DROPPED in strict_pass_gated
+        *(_rec("tr_v2_drop_all_fail", "tr_v2_all_fail", i, passed=3, total=4) for i in range(3)),
+        _rec("tr_v2_drop_all_fail", "tr_v2_all_fail", 3, status="runtime_crash", passed=0, total=4),
+        _rec("tr_v2_drop_all_fail", "tr_v2_all_fail", 4, finish_reason="length", passed=4, total=4),
+        _rec("tr_v2_drop_all_fail", "tr_v2_all_fail", 5, status="compile_failed", compiled=False, passed=0, total=4),
+        # Val task: 2 pass (1.00, 0.95) + 4 fails (0.05, 0.00, 0.00, 0.00) -> KEPT
+        _rec("tr_v2_val_keep", "tr_v2_val_fn", 0, passed=4, total=4),
+        _rec("tr_v2_val_keep", "tr_v2_val_fn", 1, passed=4, total=4, warnings=1),
+        _rec("tr_v2_val_keep", "tr_v2_val_fn", 2, passed=1, total=4),
+        _rec("tr_v2_val_keep", "tr_v2_val_fn", 3, status="runtime_timeout", passed=0, total=4),
+        _rec("tr_v2_val_keep", "tr_v2_val_fn", 4, status="compile_failed", compiled=False, passed=0, total=4),
+        _rec("tr_v2_val_keep", "tr_v2_val_fn", 5, finish_reason="length", passed=4, total=4),
+    ]
+    student_path = tmp_path / "student_k6.jsonl"
+    _write_jsonl(student_path, rollouts)
+
+    out_dir = tmp_path / "train_dir"
+    out_dir.mkdir(parents=True)
+    split_manifest = {
+        "seed": 42,
+        "val_ratio": 0.1,
+        "train_func_ids": [
+            "tr_v2_keep_1",
+            "tr_v2_keep_5",
+            "tr_v2_drop_all_pass",
+            "tr_v2_drop_all_fail",
+        ],
+        "val_func_ids": ["tr_v2_val_keep"],
+    }
+    # Pre-populate v1 offline_grpo_* and SFT/Env sentinels to prove zero overwrite!
+    sentinels = {
+        "split_manifest.json": json.dumps(split_manifest, indent=2) + "\n",
+        "offline_grpo_train.jsonl": '{"v1":"train_sentinel"}\n',
+        "offline_grpo_val.jsonl": '{"v1":"val_sentinel"}\n',
+        "offline_grpo_summary.json": '{"v1":"summary_sentinel"}\n',
+        "sft_train.jsonl": '{"sft":"sentinel"}\n',
+        "env_grpo_train.jsonl": '{"env":"sentinel"}\n',
+    }
+    for fname, text in sentinels.items():
+        (out_dir / fname).write_text(text, encoding="utf-8")
+    (out_dir / "offline_grpo_dataset").mkdir()
+    (out_dir / "offline_grpo_dataset" / "v1_marker.txt").write_text("keep_v1", encoding="utf-8")
+
+    rc = main(
+        [
+            "--only-offline-grpo",
+            "--no-anchor-teacher",
+            "--preserve-raw-response",
+            "--reward-profile",
+            "strict_pass_gated",
+            "--offline-grpo-name",
+            "offline_grpo_v2",
+            "--group-size",
+            "6",
+            "--tasks",
+            str(tasks_path),
+            "--student-rollouts",
+            str(student_path),
+            "--split-manifest",
+            str(out_dir / "split_manifest.json"),
+            "--output-dir",
+            str(out_dir),
+            "--export-hf-datasets",
+            "--require-hf-datasets",
+        ]
+    )
+    assert rc == 0
+
+    # V1 and SFT/Env files must be 100% untouched.
+    for fname, expected in sentinels.items():
+        assert (out_dir / fname).read_text(encoding="utf-8") == expected
+    assert (out_dir / "offline_grpo_dataset" / "v1_marker.txt").read_text(encoding="utf-8") == "keep_v1"
+
+    # V2 files exist with exact expected groups & rewards.
+    assert (out_dir / "offline_grpo_v2_train.jsonl").is_file()
+    assert (out_dir / "offline_grpo_v2_val.jsonl").is_file()
+    assert (out_dir / "offline_grpo_v2_dataset").is_dir()
+    assert (out_dir / "offline_grpo_v2_summary.json").is_file()
+
+    v2_summary = json.loads((out_dir / "offline_grpo_v2_summary.json").read_text(encoding="utf-8"))
+    assert v2_summary["offline_grpo_name"] == "offline_grpo_v2"
+    assert v2_summary["reward_profile"] == "strict_pass_gated"
+    assert v2_summary["hf_datasets_exported"] == {"offline_grpo_v2_dataset": True}
+    off = v2_summary["offline_grpo"]
+    assert off["sign_purity_verified"] is True
+    assert off["train_rows"] == 2
+    assert off["val_rows"] == 1
+    assert off["dropped_all_pass"] == 1
+    assert off["dropped_all_fail"] == 1
+    assert off["pass_count_histogram"] == {"1": 1, "2": 1, "5": 1}
+
+    tr_rows = load_jsonl_dataset(out_dir / "offline_grpo_v2_train.jsonl")
+    va_rows = load_jsonl_dataset(out_dir / "offline_grpo_v2_val.jsonl")
+    by_fid = {r["func_id"]: r for r in tr_rows + va_rows}
+    assert set(by_fid) == {"tr_v2_keep_1", "tr_v2_keep_5", "tr_v2_val_keep"}
+    assert by_fid["tr_v2_keep_1"]["rewards"] == [0.95, 0.05, 0.05, 0.05, 0.05, 0.05]
+    assert by_fid["tr_v2_keep_5"]["rewards"] == [1.0, 1.0, 1.0, 1.0, 0.95, 0.05]
+    assert by_fid["tr_v2_val_keep"]["rewards"] == [1.0, 0.95, 0.05, 0.0, 0.0, 0.0]
+
+    # Verify strict PyArrow schema & 100% pre-fence prose preservation in DatasetDict.
+    ds = load_from_disk(str(out_dir / "offline_grpo_v2_dataset"))
+    expected_msg_struct = pa.struct([("role", pa.string()), ("content", pa.string())])
+    for split_name in ("train", "test"):
+        split_ds = ds[split_name]
+        schema = split_ds.data.schema
+        assert schema.field("replaced_index").type == pa.int64()
+        assert schema.field("prompt").type.value_type == expected_msg_struct
+        assert schema.field("completions").type.value_type.value_type == expected_msg_struct
+        for row in split_ds:
+            assert row["replaced_index"] == -1
+            assert row["anchor_injected"] is False
+            for comp in row["completions"]:
+                assert comp[0]["content"].startswith("Step ")

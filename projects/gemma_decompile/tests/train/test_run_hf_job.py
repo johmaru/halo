@@ -515,6 +515,9 @@ def test_non_dry_run_executes_subprocess_and_propagates_exit_code(
         ),
         ({"mode": "smoke_offline_grpo", "max_steps": 0}, "max_steps must be >= 1"),
         ({"mode": "smoke_offline_grpo", "model_name_or_path": "bad;model"}, "Invalid model_name_or_path"),
+        ({"mode": "smoke_offline_grpo", "config_path": "../evil.yaml"}, "Invalid config_path"),
+        ({"mode": "train_offline_grpo_e4b", "config_path": "bad;cmd.yaml"}, "Invalid config_path"),
+        ({"mode": "train_offline_grpo_e4b", "config_path": "not_yaml.txt"}, "Invalid config_path"),
         ({"mode": "train_offline_grpo_e4b", "push_to_hub": True}, "--push-to-hub requires --hub-model-id"),
         ({"mode": "train_offline_grpo_e4b", "hub_model_id": "johmaru/m"}, "--hub-model-id requires --push-to-hub"),
         (
@@ -556,6 +559,8 @@ def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str
         ["collect_student_rollouts", "--top-p", "1.5"],
         ["collect_student_rollouts", "--run-timeout", "0"],
         ["smoke_offline_grpo", "--max-steps", "0"],
+        ["smoke_offline_grpo", "--config", "../evil.yaml"],
+        ["train_offline_grpo_e4b", "--config", "bad;cmd.yaml"],
         ["train_offline_grpo_e4b", "--push-to-hub"],
         ["train_offline_grpo_e4b", "--hub-model-id", "johmaru/private-grpo"],
         ["merge_and_push", "--adapter-dir", "relative/ckpt"],
@@ -1175,6 +1180,109 @@ def test_referenced_sft_and_offline_grpo_configs_exist_and_align_with_hub_datase
     )
     assert grpo_parsed["model_name_or_path"] == run_hf_job.DEFAULT_BASE_MODEL
     assert grpo_parsed["report_to"] == "none"
+
+    grpo_v2_cfg_path = PROJECT_ROOT.parent.parent / run_hf_job.OFFLINE_GRPO_V2_CONFIG
+    assert grpo_v2_cfg_path.is_file(), f"Missing Offline GRPO v2 config: {grpo_v2_cfg_path}"
+    grpo_v2_parsed = yaml.safe_load(grpo_v2_cfg_path.read_text(encoding="utf-8"))
+    assert grpo_v2_parsed["dataset"] == f"{run_hf_job.DEFAULT_HUB_TRAIN_REPO}:offline_grpo_v2"
+    assert grpo_v2_parsed["model_name_or_path"] == run_hf_job.DEFAULT_BASE_MODEL
+    assert grpo_v2_parsed["advantage_method"] == "z_norm"
+    assert grpo_v2_parsed["report_to"] == "none"
+
+
+def test_offline_grpo_v2_config_and_dataset_config_override_and_zero_secret_expansion(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel_gh = "gho_V2_SECRET_999"
+    sentinel_hf = "hf_V2_SECRET_888"
+    monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
+    monkeypatch.setenv("HF_TOKEN", sentinel_hf)
+
+    # 1. train_offline_grpo_e4b with --config v2 infers dataset config 'offline_grpo_v2'
+    #    and output_dir basename from YAML without rewriting a temp YAML.
+    cmd_v2_infer = run_hf_job.build_hf_job_command(
+        mode="train_offline_grpo_e4b",
+        config_path=run_hf_job.OFFLINE_GRPO_V2_CONFIG,
+        merged_name="offline-grpo-v2-gemma4-e4b-merged",
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-grpo-v2-merged",
+    )
+    script_v2 = cmd_v2_infer[-1]
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "offline_grpo_v2")' in script_v2
+    assert (
+        f"halo launch grpo/offline {run_hf_job.OFFLINE_GRPO_V2_CONFIG} --" in script_v2
+    )
+    assert "/tmp/halo_offline_grpo_dataset.yaml" not in script_v2
+    assert "--output_dir=/outputs/checkpoints/offline-grpo-v2-gemma4-e4b-lora" in script_v2
+    assert "--output-dir /tmp/offline-grpo-v2-gemma4-e4b-merged" in script_v2
+
+    # 2. smoke_offline_grpo with --config v2 + explicit --dataset-config offline_grpo_v2.
+    cmd_smoke_v2 = run_hf_job.build_hf_job_command(
+        mode="smoke_offline_grpo",
+        config_path=run_hf_job.OFFLINE_GRPO_V2_CONFIG,
+        hub_dataset_config="offline_grpo_v2",
+        max_steps=3,
+    )
+    script_smoke = cmd_smoke_v2[-1]
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "offline_grpo_v2")' in script_smoke
+    assert f"halo launch grpo/offline {run_hf_job.OFFLINE_GRPO_V2_CONFIG} --" in script_smoke
+    assert "/tmp/halo_offline_grpo_dataset.yaml" not in script_smoke
+    assert "--output_dir=/outputs/checkpoints/smoke-offline-grpo-v2-gemma4-e4b-lora" in script_smoke
+
+    # 3. Explicit --dataset-config differing from YAML writes temp YAML override from base config.
+    cmd_override = run_hf_job.build_hf_job_command(
+        mode="train_offline_grpo_e4b",
+        config_path=run_hf_job.OFFLINE_GRPO_V2_CONFIG,
+        hub_dataset_config="offline_grpo_v2_alt",
+    )
+    script_override = cmd_override[-1]
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "offline_grpo_v2_alt")' in script_override
+    assert run_hf_job.OFFLINE_GRPO_V2_CONFIG in script_override
+    assert "halo launch grpo/offline /tmp/halo_offline_grpo_dataset.yaml --" in script_override
+    assert "johmaru/gemma-decompile-halo:offline_grpo_v2_alt" in script_override
+
+    # 4. Zero client-side secret expansion across every generated argv token.
+    for cmd in (cmd_v2_infer, cmd_smoke_v2, cmd_override):
+        for arg in cmd:
+            assert os.path.expandvars(arg) == arg
+            assert "$GITHUB_TOKEN" not in arg and "${GITHUB_TOKEN}" not in arg
+            assert "$HF_TOKEN" not in arg and "${HF_TOKEN}" not in arg
+            assert sentinel_gh not in arg and sentinel_hf not in arg
+
+    # 5. CLI accepts --config + --dataset-config offline_grpo_v2 on both subcommands in --dry-run.
+    for sub_argv in (
+        [
+            "smoke_offline_grpo",
+            "--config",
+            run_hf_job.OFFLINE_GRPO_V2_CONFIG,
+            "--dataset-config",
+            "offline_grpo_v2",
+            "--max-steps",
+            "3",
+            "--dry-run",
+        ],
+        [
+            "train_offline_grpo_e4b",
+            "--config",
+            run_hf_job.OFFLINE_GRPO_V2_CONFIG,
+            "--dataset-config",
+            "offline_grpo_v2",
+            "--merged-name",
+            "offline-grpo-v2-gemma4-e4b-merged",
+            "--push-to-hub",
+            "--hub-model-id",
+            "johmaru/gemma4-e4b-decompile-grpo-v2-merged",
+            "--dry-run",
+        ],
+    ):
+        rc = run_hf_job.main(sub_argv)
+        assert rc == 0
+        out = capsys.readouterr()
+        assert run_hf_job.OFFLINE_GRPO_V2_CONFIG in out.out
+        assert "offline_grpo_v2" in out.out
+        assert sentinel_gh not in out.out and sentinel_hf not in out.out
+        assert sentinel_gh not in out.err and sentinel_hf not in out.err
 
 
 def test_merge_and_push_command_construction_and_flavors() -> None:

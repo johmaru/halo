@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
+from datasets import Dataset, DatasetDict
 from prompts.decompile import SYSTEM_PROMPT
 from scripts.eval_baseline.openai_client import ChatCompletionOutput, OpenAIChatConfig
 from scripts.offline_prep.compile_elf import CompiledElfArtifact
@@ -42,9 +45,11 @@ from scripts.train_prep.leak_gate import (
 )
 from scripts.train_prep.synthesize_seeds import build_synthesis_prompt, validate_candidate_seed
 from scripts.train_prep.upload_hf_datasets import (
+    VALID_TRAIN_CONFIGS,
     merge_frontmatter_and_body,
     render_eval_dataset_card,
     render_train_dataset_card,
+    upload_train_datasets,
 )
 from verifier.verifier import CVerifier
 
@@ -576,6 +581,99 @@ def test_upload_hf_dataset_cards_and_frontmatter_merge() -> None:
     merged = merge_frontmatter_and_body(existing, train_card)
     assert merged.startswith("---\nconfigs:\n- config_name: sft\n---\n\n# johmaru/gemma-decompile-halo")
     assert "# Old body" not in merged
+
+
+def test_upload_train_datasets_v2_preserves_all_four_configs_and_private_true(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert VALID_TRAIN_CONFIGS == ("sft", "env_grpo", "offline_grpo", "offline_grpo_v2")
+
+    v2_dir = tmp_path / "train" / "offline_grpo_v2_dataset"
+    ds = DatasetDict(
+        {
+            "train": Dataset.from_list([{"func_id": "f1"}, {"func_id": "f2"}]),
+            "test": Dataset.from_list([{"func_id": "f3"}]),
+        }
+    )
+    ds.save_to_disk(str(v2_dir))
+
+    push_calls: list[dict[str, Any]] = []
+    api_calls: dict[str, Any] = {}
+
+    def _fake_push_to_hub(self: Any, **kwargs: Any) -> None:
+        push_calls.append(kwargs)
+
+    class _FakeHfApi:
+        def create_repo(self, **kwargs: Any) -> None:
+            api_calls["create_repo"] = kwargs
+
+        def upload_file(self, **kwargs: Any) -> None:
+            api_calls["upload_file"] = kwargs
+
+    existing_readme = (
+        "---\n"
+        "dataset_info:\n"
+        "- config_name: sft\n"
+        "  splits:\n"
+        "  - name: train\n"
+        "    num_examples: 572\n"
+        "  - name: test\n"
+        "    num_examples: 76\n"
+        "- config_name: env_grpo\n"
+        "  splits:\n"
+        "  - name: train\n"
+        "    num_examples: 828\n"
+        "  - name: test\n"
+        "    num_examples: 93\n"
+        "- config_name: offline_grpo\n"
+        "  splits:\n"
+        "  - name: train\n"
+        "    num_examples: 458\n"
+        "  - name: test\n"
+        "    num_examples: 49\n"
+        "configs:\n"
+        "- config_name: sft\n"
+        "- config_name: env_grpo\n"
+        "- config_name: offline_grpo\n"
+        "- config_name: offline_grpo_v2\n"
+        "---\n\n"
+        "# Old body\n"
+    )
+
+    monkeypatch.setattr(DatasetDict, "push_to_hub", _fake_push_to_hub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(HfApi=_FakeHfApi))
+    monkeypatch.setattr(
+        "scripts.train_prep.upload_hf_datasets._download_existing_readme",
+        lambda _repo_id: existing_readme,
+    )
+
+    stats = upload_train_datasets(
+        data_root=tmp_path,
+        repo_id="johmaru/gemma-decompile-halo",
+        configs=["offline_grpo_v2"],
+        private=True,
+        dry_run=False,
+    )
+    assert stats == {"offline_grpo_v2": {"train": 2, "test": 1}}
+    assert api_calls["create_repo"] == {
+        "repo_id": "johmaru/gemma-decompile-halo",
+        "repo_type": "dataset",
+        "private": True,
+        "exist_ok": True,
+    }
+    assert len(push_calls) == 1
+    assert push_calls[0]["repo_id"] == "johmaru/gemma-decompile-halo"
+    assert push_calls[0]["config_name"] == "offline_grpo_v2"
+    assert push_calls[0]["private"] is True
+
+    uploaded_readme = api_calls["upload_file"]["path_or_fileobj"].decode("utf-8")
+    assert uploaded_readme.startswith("---\ndataset_info:\n")
+    assert "| `sft` | `572` | `76` | `648` |" in uploaded_readme
+    assert "| `env_grpo` | `828` | `93` | `921` |" in uploaded_readme
+    assert "| `offline_grpo` | `458` | `49` | `507` |" in uploaded_readme
+    assert "| `offline_grpo_v2` | `2` | `1` | `3` |" in uploaded_readme
+    assert "dataset: johmaru/gemma-decompile-halo:offline_grpo_v2" in uploaded_readme
 
 
 def test_generate_rollouts_prepends_system_prompt_for_env_grpo_rows(

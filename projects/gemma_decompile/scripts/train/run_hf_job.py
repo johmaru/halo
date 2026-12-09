@@ -46,8 +46,11 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import urlparse
+
+import yaml
 
 HALO_HOPPER_IMAGE = "public.ecr.aws/whitecircle/halo:hopper-1.3.0"
 HALO_BLACKWELL_IMAGE = "public.ecr.aws/whitecircle/halo:blackwell-1.3.0"
@@ -142,6 +145,8 @@ SFT_CONFIGS: dict[str, str] = {
     "full": f"{LOCAL_PROJECT_DIR}/configs/halo/sft_gemma4_e4b_full.yaml",
 }
 OFFLINE_GRPO_CONFIG = f"{LOCAL_PROJECT_DIR}/configs/halo/offline_grpo_gemma4_e4b_lora.yaml"
+OFFLINE_GRPO_V2_CONFIG = f"{LOCAL_PROJECT_DIR}/configs/halo/offline_grpo_v2_gemma4_e4b_lora.yaml"
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 
 DEFAULT_TIMEOUTS: dict[str, str] = {
     "smoke_sft": "30m",
@@ -180,6 +185,7 @@ _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _HUB_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SAFE_ABS_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+_SAFE_CONFIG_PATH_RE = re.compile(r"^/?[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.ya?ml$")
 _TIMEOUT_RE = re.compile(r"^[1-9][0-9]*[smhd]$")
 _FORBIDDEN_OVERRIDE_KEYS: frozenset[str] = frozenset(
     {
@@ -268,6 +274,53 @@ def validate_container_path(path: str, *, label: str) -> str:
     if not _SAFE_ABS_PATH_RE.fullmatch(path) or ".." in path.split("/"):
         raise ValueError(f"Invalid {label} {path!r}; expected an absolute container path")
     return path
+
+
+def validate_config_path(config_path: str, *, label: str = "config_path") -> str:
+    """Validate a repo-relative or container-absolute Halo YAML config path."""
+    if not _SAFE_CONFIG_PATH_RE.fullmatch(config_path) or ".." in config_path.split("/"):
+        raise ValueError(
+            f"Invalid {label} {config_path!r}; expected a clean .yaml/.yml path without '..'"
+        )
+    return config_path
+
+
+def _load_local_yaml_defaults(config_path: str) -> tuple[str | None, str | None, str | None]:
+    """Read optional ``(hub_repo, dataset_config, output_name)`` defaults from a local Halo YAML."""
+    candidates: list[Path] = []
+    if config_path.startswith("/"):
+        candidates.append(Path(config_path))
+        ws_prefix = f"{REMOTE_WORKSPACE}/"
+        if config_path.startswith(ws_prefix):
+            candidates.append(_REPO_ROOT / config_path.removeprefix(ws_prefix))
+    else:
+        candidates.append(_REPO_ROOT / config_path)
+
+    local_path = next((p for p in candidates if p.is_file()), None)
+    if local_path is None:
+        return None, None, None
+
+    parsed = yaml.safe_load(local_path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        return None, None, None
+
+    yaml_repo: str | None = None
+    yaml_cfg: str | None = None
+    raw_ds = parsed.get("dataset")
+    if isinstance(raw_ds, str) and ":" in raw_ds:
+        repo_part, cfg_part = raw_ds.rsplit(":", 1)
+        if _HUB_REPO_RE.fullmatch(repo_part) and _SAFE_NAME_RE.fullmatch(cfg_part):
+            yaml_repo = repo_part
+            yaml_cfg = cfg_part
+
+    yaml_out_name: str | None = None
+    raw_out = parsed.get("output_dir")
+    if isinstance(raw_out, str) and raw_out.strip():
+        leaf = Path(raw_out.strip()).name
+        if _SAFE_NAME_RE.fullmatch(leaf) and ".." not in leaf:
+            yaml_out_name = leaf
+
+    return yaml_repo, yaml_cfg, yaml_out_name
 
 
 def validate_model_source(model: str, *, label: str) -> str:
@@ -471,6 +524,7 @@ def build_offline_grpo_launch_command(
     extra_overrides: Sequence[str] = (),
 ) -> list[str]:
     """Build the in-container ``halo launch grpo/offline`` command for Gemma-4 E4B."""
+    validate_config_path(config_path, label="config_path")
     validate_model_source(model_name_or_path, label="model_name_or_path")
     clean_report_to = validate_report_to(report_to)
     overrides = validate_extra_overrides(extra_overrides)
@@ -1371,6 +1425,7 @@ def build_container_script(
     hub_model_id: str | None = None,
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
     hub_dataset_config: str | None = None,
+    config_path: str | None = None,
     model_name_or_path: str = DEFAULT_BASE_MODEL,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
@@ -1472,7 +1527,20 @@ def build_container_script(
     force_sdpa = flavor.startswith("rtx-pro-6000")
 
     if mode in OFFLINE_GRPO_MODES:
-        resolved_hub_config = hub_dataset_config or DEFAULT_OFFLINE_GRPO_DATASET_CONFIG
+        base_config_path = (
+            validate_config_path(config_path, label="config_path")
+            if config_path is not None
+            else OFFLINE_GRPO_CONFIG
+        )
+        yaml_repo, yaml_cfg, yaml_out_name = _load_local_yaml_defaults(base_config_path)
+        resolved_hub_dataset = (
+            yaml_repo
+            if (hub_dataset == DEFAULT_HUB_TRAIN_REPO and yaml_repo is not None)
+            else hub_dataset
+        )
+        resolved_hub_config = (
+            hub_dataset_config or yaml_cfg or DEFAULT_OFFLINE_GRPO_DATASET_CONFIG
+        )
         if mode == "smoke_offline_grpo" and (push_to_hub or hub_model_id):
             raise ValueError(
                 "smoke_offline_grpo does not support pushing checkpoints to Hugging Face Hub"
@@ -1484,38 +1552,51 @@ def build_container_script(
         if hub_model_id:
             validate_hub_repo_id(hub_model_id, label="hub_model_id")
 
-        resolved_out_name = output_name or (
-            DEFAULT_OFFLINE_GRPO_SMOKE_OUTPUT_NAME
-            if mode == "smoke_offline_grpo"
-            else DEFAULT_OFFLINE_GRPO_OUTPUT_NAME
-        )
+        if output_name:
+            resolved_out_name = output_name
+        elif mode == "smoke_offline_grpo":
+            if (
+                config_path is not None
+                and yaml_out_name
+                and yaml_out_name != DEFAULT_OFFLINE_GRPO_OUTPUT_NAME
+            ):
+                resolved_out_name = f"smoke-{yaml_out_name}"
+            else:
+                resolved_out_name = DEFAULT_OFFLINE_GRPO_SMOKE_OUTPUT_NAME
+        else:
+            resolved_out_name = yaml_out_name or DEFAULT_OFFLINE_GRPO_OUTPUT_NAME
         resolved_merged_name = merged_name or DEFAULT_OFFLINE_GRPO_MERGED_NAME
         validate_safe_name(resolved_out_name, label="output_name")
         validate_safe_name(resolved_merged_name, label="merged_name")
 
         out_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_out_name}"
-        config_path = OFFLINE_GRPO_CONFIG
+        launch_config_path = base_config_path
         lines: list[str] = [
             f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
             *build_git_sync_commands(repo_url=repo_url, branch=branch),
             shlex.join(
                 build_hub_dataset_check_command(
-                    hub_dataset=hub_dataset,
+                    hub_dataset=resolved_hub_dataset,
                     hub_dataset_config=resolved_hub_config,
                 )
             ),
         ]
-        if (
-            hub_dataset != DEFAULT_HUB_TRAIN_REPO
-            or resolved_hub_config != DEFAULT_OFFLINE_GRPO_DATASET_CONFIG
-        ):
-            config_path = "/tmp/halo_offline_grpo_dataset.yaml"
+        if yaml_repo is not None and yaml_cfg is not None:
+            needs_dataset_override = (
+                resolved_hub_dataset != yaml_repo or resolved_hub_config != yaml_cfg
+            )
+        else:
+            needs_dataset_override = (
+                resolved_hub_dataset != DEFAULT_HUB_TRAIN_REPO or hub_dataset_config is not None
+            )
+        if needs_dataset_override:
+            launch_config_path = "/tmp/halo_offline_grpo_dataset.yaml"
             lines.append(
                 shlex.join(
                     build_yaml_dataset_override_command(
-                        base_config_path=OFFLINE_GRPO_CONFIG,
-                        dest_config_path=config_path,
-                        dataset_spec=f"{hub_dataset}:{resolved_hub_config}",
+                        base_config_path=base_config_path,
+                        dest_config_path=launch_config_path,
+                        dataset_spec=f"{resolved_hub_dataset}:{resolved_hub_config}",
                     )
                 )
             )
@@ -1525,7 +1606,7 @@ def build_container_script(
                 raise ValueError(f"max_steps must be >= 1, got {max_steps}")
             grpo_cmd = build_offline_grpo_launch_command(
                 output_dir=out_dir,
-                config_path=config_path,
+                config_path=launch_config_path,
                 model_name_or_path=model_name_or_path,
                 nproc=nproc,
                 max_steps=max_steps,
@@ -1541,7 +1622,7 @@ def build_container_script(
 
         grpo_cmd = build_offline_grpo_launch_command(
             output_dir=out_dir,
-            config_path=config_path,
+            config_path=launch_config_path,
             model_name_or_path=model_name_or_path,
             nproc=nproc,
             max_steps=None,
@@ -1693,6 +1774,7 @@ def build_hf_job_command(
     hub_model_id: str | None = None,
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
     hub_dataset_config: str | None = None,
+    config_path: str | None = None,
     model_name_or_path: str = DEFAULT_BASE_MODEL,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
@@ -1779,6 +1861,7 @@ def build_hf_job_command(
         hub_model_id=hub_model_id,
         hub_dataset=hub_dataset,
         hub_dataset_config=hub_dataset_config,
+        config_path=config_path,
         model_name_or_path=model_name_or_path,
         extra_overrides=extra_overrides,
         sft_model=sft_model,
@@ -1959,6 +2042,14 @@ def _add_offline_grpo_shared_arguments(parser: argparse.ArgumentParser) -> None:
     """Register CLI arguments shared across ``smoke_offline_grpo`` and ``train_offline_grpo_e4b``."""
     _add_common_job_arguments(parser)
     parser.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "Halo Offline GRPO YAML config path (relative to /workspace or absolute; "
+            f"default: {OFFLINE_GRPO_CONFIG})."
+        ),
+    )
+    parser.add_argument(
         "--model-name-or-path",
         default=DEFAULT_BASE_MODEL,
         help=f"Base/policy model Hub ID or container path (default: {DEFAULT_BASE_MODEL}).",
@@ -1970,8 +2061,13 @@ def _add_offline_grpo_shared_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--hub-dataset-config",
-        default=DEFAULT_OFFLINE_GRPO_DATASET_CONFIG,
-        help=f"Hub dataset config holding Offline GRPO groups (default: {DEFAULT_OFFLINE_GRPO_DATASET_CONFIG}).",
+        "--dataset-config",
+        dest="hub_dataset_config",
+        default=None,
+        help=(
+            "Hub dataset config holding Offline GRPO groups "
+            f"(default: inferred from --config YAML, else {DEFAULT_OFFLINE_GRPO_DATASET_CONFIG})."
+        ),
     )
     parser.add_argument(
         "--output-name",
@@ -2358,6 +2454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hub_model_id=getattr(args, "hub_model_id", None),
             hub_dataset=getattr(args, "hub_dataset", DEFAULT_HUB_TRAIN_REPO),
             hub_dataset_config=getattr(args, "hub_dataset_config", None),
+            config_path=getattr(args, "config", None),
             model_name_or_path=getattr(args, "model_name_or_path", DEFAULT_BASE_MODEL),
             extra_overrides=getattr(args, "extra_override", ()),
             sft_model=getattr(args, "sft_model", DEFAULT_SFT_MODEL),

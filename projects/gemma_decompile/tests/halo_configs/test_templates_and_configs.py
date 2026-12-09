@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
+import itertools
 import sys
 import types
 from pathlib import Path
@@ -47,6 +49,7 @@ EXPECTED_CONFIG_FILES: tuple[str, ...] = (
     "sft_gemma4_e4b_full.yaml",
     "sft_gemma4_26b_a4b_ep.yaml",
     "offline_grpo_gemma4_e4b_lora.yaml",
+    "offline_grpo_v2_gemma4_e4b_lora.yaml",
     "offline_grpo_gemma4_26b_a4b_ep.yaml",
     "env_grpo_gemma4_e4b_lora.yaml",
 )
@@ -55,6 +58,7 @@ DENSE_E4B_CONFIGS: tuple[str, ...] = (
     "sft_gemma4_e4b_lora.yaml",
     "sft_gemma4_e4b_full.yaml",
     "offline_grpo_gemma4_e4b_lora.yaml",
+    "offline_grpo_v2_gemma4_e4b_lora.yaml",
     "env_grpo_gemma4_e4b_lora.yaml",
 )
 
@@ -157,6 +161,8 @@ def test_all_halo_configs_share_reproducibility_and_sdpa_invariants(filename: st
     assert cfg.get("text_only_model") is not True
     if filename.startswith("sft_"):
         assert cfg["dataset"] == "johmaru/gemma-decompile-halo:sft"
+    elif filename.startswith("offline_grpo_v2_"):
+        assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_v2"
     elif filename.startswith("offline_grpo_"):
         assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo"
     elif filename.startswith("env_grpo_"):
@@ -282,7 +288,11 @@ def test_merge_sft_lora_command_and_checkpoint_validation(tmp_path: Path) -> Non
 
 
 def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
-    for filename in ("offline_grpo_gemma4_e4b_lora.yaml", "offline_grpo_gemma4_26b_a4b_ep.yaml"):
+    for filename in (
+        "offline_grpo_gemma4_e4b_lora.yaml",
+        "offline_grpo_v2_gemma4_e4b_lora.yaml",
+        "offline_grpo_gemma4_26b_a4b_ep.yaml",
+    ):
         _, cfg = _load_yaml(filename)
         assert cfg["max_prompt_length"] == 14336
         assert cfg["use_chunked_grpo_logprobs"] is True
@@ -296,18 +306,41 @@ def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
             assert cfg["kl_beta"] == pytest.approx(0.04)
             assert cfg["generate_eval_examples"] is False
             assert "num_eval_examples" not in cfg
+        elif filename == "offline_grpo_v2_gemma4_e4b_lora.yaml":
+            assert cfg["model_name_or_path"] == "google/gemma-4-E4B-it"
+            assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_v2"
+            assert cfg["max_completion_length"] == 8256
+            assert cfg["advantage_method"] == "z_norm"
+            assert cfg["best_completion_emphasis"] == pytest.approx(0.0)
+            assert cfg["kl_beta"] == pytest.approx(0.05)
+            assert cfg["learning_rate"] == pytest.approx(1.5e-05)
+            assert cfg["initial_min_log_prob"] == pytest.approx(-0.5)
+            assert cfg["min_log_prob"] == pytest.approx(-1.8)
+            assert cfg["num_train_epochs"] == pytest.approx(1.0)
+            assert cfg["eval_steps"] == 100
+            assert cfg["save_steps"] == 100
+            assert cfg["output_dir"] == "checkpoints/offline-grpo-v2-gemma4-e4b-lora"
+            assert cfg["generate_eval_examples"] is False
+            assert "num_eval_examples" not in cfg
         else:
             assert cfg["max_completion_length"] == 6144
 
 
-def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs() -> None:
-    """Validate every key in offline_grpo_gemma4_e4b_lora.yaml against Halo's OfflineGRPO dataclasses."""
-    _, cfg = _load_yaml("offline_grpo_gemma4_e4b_lora.yaml")
+@pytest.mark.parametrize(
+    "filename",
+    ("offline_grpo_gemma4_e4b_lora.yaml", "offline_grpo_v2_gemma4_e4b_lora.yaml"),
+)
+def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs(
+    filename: str,
+) -> None:
+    """Validate every key in Offline GRPO E4B YAMLs against Halo's OfflineGRPO dataclasses."""
+    _, cfg = _load_yaml(filename)
 
-    def _collect_dataclass_fields(rel_path: str) -> tuple[set[str], set[str]]:
+    def _collect_dataclass_fields(rel_path: str) -> tuple[set[str], set[str], dict[str, set[str]]]:
         tree = ast.parse((HALO_ROOT / rel_path).read_text(encoding="utf-8"))
         init_fields: set[str] = set()
         non_init_fields: set[str] = set()
+        literal_choices: dict[str, set[str]] = {}
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -327,15 +360,31 @@ def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs(
                     non_init_fields.add(item.target.id)
                 else:
                     init_fields.add(item.target.id)
-        return init_fields, non_init_fields
+                ann = item.annotation
+                if (
+                    isinstance(ann, ast.Subscript)
+                    and isinstance(ann.value, ast.Name)
+                    and ann.value.id == "Literal"
+                    and isinstance(ann.slice, ast.Tuple)
+                ):
+                    literal_choices[item.target.id] = {
+                        elt.value
+                        for elt in ann.slice.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    }
+        return init_fields, non_init_fields, literal_choices
 
-    offline_init, offline_non_init = _collect_dataclass_fields("halo/configs/grpo_offline.py")
-    grpo_init, _ = _collect_dataclass_fields("halo/configs/grpo.py")
-    script_init, _ = _collect_dataclass_fields("halo/configs/script_arguments.py")
-    parallel_init, _ = _collect_dataclass_fields("halo/configs/parallelism_arguments.py")
+    offline_init, offline_non_init, offline_literals = _collect_dataclass_fields(
+        "halo/configs/grpo_offline.py"
+    )
+    grpo_init, _, _ = _collect_dataclass_fields("halo/configs/grpo.py")
+    script_init, _, _ = _collect_dataclass_fields("halo/configs/script_arguments.py")
+    parallel_init, _, _ = _collect_dataclass_fields("halo/configs/parallelism_arguments.py")
 
     # Confirm key OfflineGRPOConfig / OfflineGRPOScriptArguments contracts directly from Halo source.
     assert "kl_beta" in offline_init
+    assert "advantage_method" in offline_init
+    assert "best_completion_emphasis" in offline_init
     assert "max_prompt_length" in offline_init
     assert "max_completion_length" in offline_init
     assert "drop_degenerate_groups" in offline_init
@@ -346,6 +395,9 @@ def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs(
     assert "num_eval_examples" in script_init
     if cfg.get("generate_eval_examples") is False:
         assert "num_eval_examples" not in cfg, "Halo rejects num_eval_examples when generate_eval_examples is false"
+    for lit_key, valid_vals in offline_literals.items():
+        if lit_key in cfg:
+            assert cfg[lit_key] in valid_vals, f"{filename}: {lit_key}={cfg[lit_key]!r} not in {valid_vals}"
 
     # Standard TRL ModelConfig + Transformers TrainingArguments fields accepted by OfflineGRPO parser.
     inherited_fields: set[str] = {
@@ -380,7 +432,73 @@ def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs(
     }
     allowed_keys = offline_init | grpo_init | script_init | parallel_init | inherited_fields
     unknown = sorted(set(cfg.keys()) - allowed_keys)
-    assert not unknown, f"offline_grpo_gemma4_e4b_lora.yaml has invalid OfflineGRPO keys: {unknown}"
+    assert not unknown, f"{filename} has invalid OfflineGRPO keys: {unknown}"
+
+
+def test_halo_compute_group_advantages_z_norm_sign_purity_all_70_k6_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Halo's real compute_group_advantages with v2's z_norm is sign-pure on all 70 K=6 groups."""
+    _, cfg = _load_yaml("offline_grpo_v2_gemma4_e4b_lora.yaml")
+    method = cfg["advantage_method"]
+    emphasis = cfg["best_completion_emphasis"]
+    assert method == "z_norm"
+    assert emphasis == pytest.approx(0.0)
+
+    # Load halo/trainers/grpo/objective/advantages.py without requiring CUDA/torch/scipy on Windows CPU.
+    stub_torch = types.ModuleType("torch")
+    stub_torch.Tensor = object  # type: ignore[attr-defined]
+    stub_accel = types.ModuleType("accelerate")
+    stub_accel_utils = types.ModuleType("accelerate.utils")
+    stub_accel_utils.gather = lambda x: x  # type: ignore[attr-defined]
+    stub_scipy = types.ModuleType("scipy")
+    stub_scipy.stats = types.SimpleNamespace()  # type: ignore[attr-defined]
+    stub_halo_consensus = types.ModuleType("halo.runtime.consensus")
+    stub_halo_consensus.rank_consensus = lambda ok: types.SimpleNamespace(all_ok=ok)  # type: ignore[attr-defined]
+    for mod_name, mod_obj in (
+        ("torch", stub_torch),
+        ("accelerate", stub_accel),
+        ("accelerate.utils", stub_accel_utils),
+        ("scipy", stub_scipy),
+        ("halo.runtime.consensus", stub_halo_consensus),
+    ):
+        if mod_name not in sys.modules:
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    adv_path = HALO_ROOT / "halo" / "trainers" / "grpo" / "objective" / "advantages.py"
+    spec = importlib.util.spec_from_file_location("_halo_advantages_v2_test", adv_path)
+    assert spec is not None and spec.loader is not None
+    adv_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adv_mod)
+
+    assert method in adv_mod.GROUP_ADVANTAGE_METHODS
+
+    all_k6_groups = [
+        list(comb)
+        for comb in itertools.combinations_with_replacement((1.00, 0.95, 0.05, 0.00), 6)
+        if 1 <= sum(1 for r in comb if r >= 0.95) <= 5
+    ]
+    assert len(all_k6_groups) == 70
+
+    # Ensure key boundary groups are explicitly included.
+    for boundary in (
+        [0.95, 0.05, 0.05, 0.05, 0.05, 0.05],
+        [0.95, 0.05, 0.05, 0.00, 0.00, 0.00],
+        [1.00, 0.05, 0.05, 0.05, 0.00, 0.00],
+        [1.00, 1.00, 1.00, 1.00, 0.95, 0.05],
+        [1.00, 0.95, 0.95, 0.95, 0.95, 0.05],
+    ):
+        assert sorted(boundary, reverse=True) in all_k6_groups
+
+    for grp in all_k6_groups:
+        advs = adv_mod.compute_group_advantages(grp, method=method, best_completion_emphasis=emphasis)
+        assert len(advs) == 6
+        assert sum(advs) == pytest.approx(0.0, abs=1e-9)
+        for reward, adv in zip(grp, advs, strict=True):
+            if reward >= 0.95:
+                assert adv > 0.0, f"Non-positive advantage {adv} for passing reward {reward} in {grp}"
+            else:
+                assert adv < 0.0, f"Non-negative advantage {adv} for failing reward {reward} in {grp}"
 
 
 @pytest.mark.parametrize("filename", DENSE_E4B_CONFIGS)
