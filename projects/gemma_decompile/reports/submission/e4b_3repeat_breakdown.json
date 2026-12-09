@@ -1,0 +1,154 @@
+{
+  "hf_job_id": "6b198c0627757469b97018c5",
+  "hardware": "H200",
+  "gpus": 1,
+  "image": "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0",
+  "baseline_model": "google/gemma-4-E4B-it",
+  "final_model": "johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged",
+  "eval_dataset": "johmaru/gemma-decompile-eval",
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "temperature": 0.0,
+  "max_model_len": 24576,
+  "max_tokens": 8192,
+  "wall_clock_minutes": 25.77,
+  "transitions": {
+    "standard": [
+      {
+        "seed": 42,
+        "P_to_P": 58,
+        "P_to_F": 29,
+        "F_to_P": 35,
+        "F_to_F": 94,
+        "net": 6
+      },
+      {
+        "seed": 43,
+        "P_to_P": 65,
+        "P_to_F": 21,
+        "F_to_P": 26,
+        "F_to_F": 104,
+        "net": 5
+      },
+      {
+        "seed": 44,
+        "P_to_P": 63,
+        "P_to_F": 24,
+        "F_to_P": 35,
+        "F_to_F": 94,
+        "net": 11
+      }
+    ],
+    "hard": [
+      {
+        "seed": 42,
+        "P_to_P": 1,
+        "P_to_F": 1,
+        "F_to_P": 2,
+        "F_to_F": 20,
+        "net": 1
+      },
+      {
+        "seed": 43,
+        "P_to_P": 0,
+        "P_to_F": 0,
+        "F_to_P": 3,
+        "F_to_F": 21,
+        "net": 3
+      },
+      {
+        "seed": 44,
+        "P_to_P": 0,
+        "P_to_F": 0,
+        "F_to_P": 1,
+        "F_to_F": 23,
+        "net": 1
+      }
+    ]
+  },
+  "by_opt_level": {
+    "standard": {
+      "O1": {
+        "baseline_mean": 0.444444,
+        "final_mean": 0.490741,
+        "delta_pp": 4.63
+      },
+      "O2": {
+        "baseline_mean": 0.384259,
+        "final_mean": 0.402778,
+        "delta_pp": 1.85
+      },
+      "O3": {
+        "baseline_mean": 0.375,
+        "final_mean": 0.412037,
+        "delta_pp": 3.7
+      }
+    },
+    "hard": {
+      "O3": {
+        "baseline_mean": 0.027778,
+        "final_mean": 0.097222,
+        "delta_pp": 6.94
+      }
+    }
+  },
+  "by_category": {
+    "standard": {
+      "array_pointer": {
+        "baseline_mean": 0.416667,
+        "final_mean": 0.37963,
+        "delta_pp": -3.7
+      },
+      "bitwise": {
+        "baseline_mean": 0.731481,
+        "final_mean": 0.75,
+        "delta_pp": 1.85
+      },
+      "control_arithmetic": {
+        "baseline_mean": 0.314815,
+        "final_mean": 0.416667,
+        "delta_pp": 10.19
+      },
+      "hash_checksum": {
+        "baseline_mean": 0.212963,
+        "final_mean": 0.314815,
+        "delta_pp": 10.19
+      },
+      "state_machine": {
+        "baseline_mean": 0.296296,
+        "final_mean": 0.268519,
+        "delta_pp": -2.78
+      },
+      "struct_layout": {
+        "baseline_mean": 0.435185,
+        "final_mean": 0.481481,
+        "delta_pp": 4.63
+      }
+    },
+    "hard": {
+      "hard_jumptable_fsm": {
+        "baseline_mean": 0.0,
+        "final_mean": 0.0,
+        "delta_pp": 0.0
+      },
+      "hard_multi_func_tu": {
+        "baseline_mean": 0.055556,
+        "final_mean": 0.055556,
+        "delta_pp": 0.0
+      },
+      "hard_simd_vectorized": {
+        "baseline_mean": 0.055556,
+        "final_mean": 0.333333,
+        "delta_pp": 27.78
+      },
+      "hard_struct_layout": {
+        "baseline_mean": 0.0,
+        "final_mean": 0.0,
+        "delta_pp": 0.0
+      }
+    }
+  }
+}
