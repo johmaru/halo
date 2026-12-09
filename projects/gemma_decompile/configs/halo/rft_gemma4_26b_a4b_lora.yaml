@@ -1,0 +1,66 @@
+# Verified Hybrid Decompilation — On-Policy RFT LoRA (Gemma-4 26B-A4B-it, MoE EP=1 on 1x H200, Thinking OFF)
+# Trains attention-only LoRA (r=64) on Base 26B-A4B's own purified, loop-free, zero-warning clean-stopping
+# trajectories (mixed tasks + 25% stratified all_pass replay at median length) with conservative LR=5e-6.
+# assistant_message_template: "<channel|>" masks system/user/<|turn>model\n/<|channel>thought\n to -100 while
+# supervising the assistant C implementation AND closing <turn|> stop token.
+# Launch: halo launch sft projects/gemma_decompile/configs/halo/rft_gemma4_26b_a4b_lora.yaml
+
+# --- Model & Chat Template ---
+model_name_or_path: google/gemma-4-26B-A4B-it
+chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-26b-chat.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+# --- MoE & Parallelism (1x H200 local Grouped GEMM) ---
+moe_balancing: none
+expert_parallel_size: 1
+
+# --- Dataset (pre-split strictly by func_id; never set test_size here) ---
+dataset: johmaru/gemma-decompile-halo:rft_26b
+conversation_field: messages
+packing: false
+max_length: 20480
+
+# --- PEFT (Attention-only LoRA; compatible with vLLM --enable-lora --max-lora-rank 64) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+
+# --- Training (~404 train rows / grad_accum 6 = ~67 steps/epoch) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 6
+num_train_epochs: 1.0
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 5
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+
+# --- Checkpointing & Evaluation (retains ~0.5 epoch ckpt-34 and 1.0 epoch ckpt-67) ---
+output_dir: checkpoints/rft-gemma4-26b-a4b-lora
+save_steps: 34
+eval_strategy: steps
+eval_steps: 34
+save_total_limit: 4
+save_only_model: true
+
+# --- Logging & DataLoader ---
+logging_steps: 1
+logging_first_step: true
+report_to: "none"
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Tokens & Completion Masking ---
+train_on_completions_only: true
+assistant_message_template: "<channel|>"
+pad_token: <pad>

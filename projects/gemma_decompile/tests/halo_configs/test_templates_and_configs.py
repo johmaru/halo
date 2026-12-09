@@ -48,6 +48,7 @@ EXPECTED_CONFIG_FILES: tuple[str, ...] = (
     "sft_gemma4_e4b_lora.yaml",
     "sft_gemma4_e4b_full.yaml",
     "sft_gemma4_26b_a4b_ep.yaml",
+    "rft_gemma4_26b_a4b_lora.yaml",
     "offline_grpo_gemma4_e4b_lora.yaml",
     "offline_grpo_v2_gemma4_e4b_lora.yaml",
     "offline_grpo_gemma4_26b_a4b_ep.yaml",
@@ -65,6 +66,7 @@ DENSE_E4B_CONFIGS: tuple[str, ...] = (
 
 MOE_26B_CONFIGS: tuple[str, ...] = (
     "sft_gemma4_26b_a4b_ep.yaml",
+    "rft_gemma4_26b_a4b_lora.yaml",
     "offline_grpo_gemma4_26b_a4b_ep.yaml",
     "offline_grpo_v2_gemma4_26b_a4b_lora.yaml",
 )
@@ -163,6 +165,8 @@ def test_all_halo_configs_share_reproducibility_and_sdpa_invariants(filename: st
     assert cfg.get("text_only_model") is not True
     if filename.startswith("sft_"):
         assert cfg["dataset"] == "johmaru/gemma-decompile-halo:sft"
+    elif filename == "rft_gemma4_26b_a4b_lora.yaml":
+        assert cfg["dataset"] == "johmaru/gemma-decompile-halo:rft_26b"
     elif filename == "offline_grpo_v2_gemma4_26b_a4b_lora.yaml":
         assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_26b_v2"
     elif filename.startswith("offline_grpo_v2_"):
@@ -580,7 +584,11 @@ def test_dense_e4b_configs_omit_moe_only_keys(filename: str) -> None:
 @pytest.mark.parametrize("filename", MOE_26B_CONFIGS)
 def test_moe_26b_configs_set_ep_and_moe_balancing_none(filename: str) -> None:
     _, cfg = _load_yaml(filename)
-    expected_ep = 1 if filename == "offline_grpo_v2_gemma4_26b_a4b_lora.yaml" else 8
+    expected_ep = (
+        1
+        if filename in {"offline_grpo_v2_gemma4_26b_a4b_lora.yaml", "rft_gemma4_26b_a4b_lora.yaml"}
+        else 8
+    )
     assert cfg["expert_parallel_size"] == expected_ep
     assert cfg["moe_balancing"] == "none"
 

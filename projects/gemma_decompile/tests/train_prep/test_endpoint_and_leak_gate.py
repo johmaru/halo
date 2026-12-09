@@ -596,6 +596,7 @@ def test_upload_train_datasets_v2_preserves_all_four_configs_and_private_true(
         "offline_grpo",
         "offline_grpo_v2",
         "offline_grpo_26b_v2",
+        "rft_26b",
     )
 
     v2_dir = tmp_path / "train" / "offline_grpo_v2_dataset"

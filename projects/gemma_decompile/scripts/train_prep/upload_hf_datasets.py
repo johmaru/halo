@@ -27,6 +27,7 @@ VALID_TRAIN_CONFIGS: tuple[str, ...] = (
     "offline_grpo",
     "offline_grpo_v2",
     "offline_grpo_26b_v2",
+    "rft_26b",
 )
 
 
@@ -237,6 +238,7 @@ def upload_train_datasets(
     offline_grpo_dir: Path | None = None,
     offline_grpo_v2_dir: Path | None = None,
     offline_grpo_26b_v2_dir: Path | None = None,
+    rft_26b_dir: Path | None = None,
     private: bool = True,
     dry_run: bool = False,
 ) -> dict[str, dict[str, int]]:
@@ -254,6 +256,7 @@ def upload_train_datasets(
         "offline_grpo_26b_v2": (
             offline_grpo_26b_v2_dir or (data_root / "train" / "offline_grpo_26b_v2_dataset")
         ),
+        "rft_26b": rft_26b_dir or (data_root / "train" / "rft_26b_dataset"),
     }
 
     loaded: dict[str, Any] = {}
@@ -401,6 +404,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit path to offline_grpo_26b_v2_dataset DatasetDict.",
     )
+    parser.add_argument(
+        "--rft-26b-dir",
+        type=Path,
+        default=None,
+        help="Optional explicit path to rft_26b_dataset DatasetDict.",
+    )
     parser.add_argument("--skip-train", action="store_true", help="Skip uploading training configs.")
     parser.add_argument("--skip-eval", action="store_true", help="Skip uploading eval configs.")
     parser.add_argument(
@@ -429,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             offline_grpo_dir=args.offline_grpo_dir,
             offline_grpo_v2_dir=args.offline_grpo_v2_dir,
             offline_grpo_26b_v2_dir=args.offline_grpo_26b_v2_dir,
+            rft_26b_dir=args.rft_26b_dir,
             private=private,
             dry_run=args.dry_run,
         )

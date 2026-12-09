@@ -543,6 +543,7 @@ def build_sft_launch_command(
     *,
     variant: str = "lora",
     output_dir: str,
+    config_path: str | None = None,
     nproc: int = 1,
     max_steps: int | None = None,
     report_to: str = "none",
@@ -550,7 +551,7 @@ def build_sft_launch_command(
     force_sdpa: bool = False,
     extra_overrides: Sequence[str] = (),
 ) -> list[str]:
-    """Build the in-container ``halo launch sft`` command for Gemma-4 E4B."""
+    """Build the in-container ``halo launch sft`` command for Gemma-4 E4B/26B."""
     validate_variant(variant)
     clean_report_to = validate_report_to(report_to)
     overrides = validate_extra_overrides(extra_overrides)
@@ -559,8 +560,12 @@ def build_sft_launch_command(
     if max_steps is not None and max_steps < 1:
         raise ValueError(f"max_steps must be >= 1, got {max_steps}")
 
-    config_path = SFT_CONFIGS[variant]
-    cmd = ["halo", "launch", "sft", config_path]
+    resolved_config = (
+        validate_config_path(config_path, label="config_path")
+        if config_path is not None
+        else SFT_CONFIGS[variant]
+    )
+    cmd = ["halo", "launch", "sft", resolved_config]
     if nproc > 1:
         cmd.extend(["--nproc", str(nproc)])
     cmd.extend(
@@ -2118,7 +2123,19 @@ def build_container_script(
         return "\n".join(lines)
 
     validate_variant(variant)
-    resolved_hub_config = hub_dataset_config or DEFAULT_HUB_TRAIN_CONFIG
+    resolved_hf_home = validate_container_path(hf_home, label="hf_home")
+    resolved_sft_config = (
+        validate_config_path(config_path, label="config_path")
+        if config_path is not None
+        else SFT_CONFIGS[variant]
+    )
+    yaml_repo, yaml_cfg, yaml_out_name, _yaml_model = _load_local_yaml_defaults(resolved_sft_config)
+    resolved_hub_dataset = (
+        yaml_repo
+        if (hub_dataset == DEFAULT_HUB_TRAIN_REPO and yaml_repo is not None)
+        else hub_dataset
+    )
+    resolved_hub_config = hub_dataset_config or yaml_cfg or DEFAULT_HUB_TRAIN_CONFIG
     if mode == "smoke_sft" and (push_to_hub or hub_model_id):
         raise ValueError("smoke_sft does not support pushing checkpoints to Hugging Face Hub")
     if push_to_hub and not hub_model_id:
@@ -2128,9 +2145,14 @@ def build_container_script(
     if hub_model_id:
         validate_hub_repo_id(hub_model_id, label="hub_model_id")
 
-    resolved_out_name = output_name or (
-        "smoke-sft-gemma4-e4b" if mode == "smoke_sft" else f"sft-gemma4-e4b-{variant}"
-    )
+    if output_name:
+        resolved_out_name = output_name
+    elif config_path is not None and yaml_out_name:
+        resolved_out_name = f"smoke-{yaml_out_name}" if mode == "smoke_sft" else yaml_out_name
+    else:
+        resolved_out_name = (
+            "smoke-sft-gemma4-e4b" if mode == "smoke_sft" else f"sft-gemma4-e4b-{variant}"
+        )
     resolved_merged_name = merged_name or DEFAULT_MERGED_NAME
     validate_safe_name(resolved_out_name, label="output_name")
     validate_safe_name(resolved_merged_name, label="merged_name")
@@ -2138,7 +2160,7 @@ def build_container_script(
     out_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_out_name}"
 
     lines = [
-        f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
+        f"mkdir -p {shlex.quote(resolved_hf_home)} {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
         *build_git_sync_commands(repo_url=repo_url, branch=branch),
     ]
 
@@ -2148,7 +2170,7 @@ def build_container_script(
         lines.append(
             shlex.join(
                 build_hub_dataset_check_command(
-                    hub_dataset=hub_dataset,
+                    hub_dataset=resolved_hub_dataset,
                     hub_dataset_config=resolved_hub_config,
                 )
             )
@@ -2156,6 +2178,7 @@ def build_container_script(
         sft_cmd = build_sft_launch_command(
             variant=variant,
             output_dir=out_dir,
+            config_path=resolved_sft_config,
             nproc=nproc,
             max_steps=max_steps,
             report_to=clean_report_to,
@@ -2168,9 +2191,19 @@ def build_container_script(
         lines.append('echo "Smoke checkpoint verified at ${LATEST_CKPT}"')
         return "\n".join(lines)
 
+    if config_path is not None:
+        lines.append(
+            shlex.join(
+                build_hub_dataset_check_command(
+                    hub_dataset=resolved_hub_dataset,
+                    hub_dataset_config=resolved_hub_config,
+                )
+            )
+        )
     sft_cmd = build_sft_launch_command(
         variant=variant,
         output_dir=out_dir,
+        config_path=resolved_sft_config,
         nproc=nproc,
         max_steps=None,
         report_to=clean_report_to,
@@ -2299,6 +2332,7 @@ def build_hf_job_command(
         validate_variant(variant)
         image = train_image
         container_env = dict(DEFAULT_CONTAINER_ENV)
+        container_env["HF_HOME"] = resolved_hf_home
         clean_report_to = validate_report_to(report_to)
         default_name = (
             f"halo-e4b-smoke-{variant}-{flavor}"
@@ -2493,6 +2527,16 @@ def _add_shared_arguments(parser: argparse.ArgumentParser) -> None:
         choices=VALID_VARIANTS,
         default="lora",
         help="E4B SFT recipe variant (default: lora).",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Optional explicit Halo SFT/RFT YAML config path (overrides --variant default).",
+    )
+    parser.add_argument(
+        "--hf-home",
+        default=DEFAULT_HF_HOME,
+        help=f"Container HF_HOME cache directory (default: {DEFAULT_HF_HOME}; pass /tmp/hf for 0 GB bucket cache).",
     )
     parser.add_argument(
         "--output-name",
