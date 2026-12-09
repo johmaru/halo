@@ -510,6 +510,10 @@ def test_non_dry_run_executes_subprocess_and_propagates_exit_code(
         ({"mode": "collect_student_rollouts", "top_p": 1.2}, "top_p must be in"),
         ({"mode": "collect_student_rollouts", "top_k": -1}, "top_k must be >= 0"),
         ({"mode": "collect_student_rollouts", "run_timeout": 0.0}, "run_timeout must be > 0.0"),
+        ({"mode": "collect_student_rollouts", "chat_template": "relative/template.jinja"}, "Invalid chat_template"),
+        ({"mode": "collect_student_rollouts", "hf_home": "relative/hf"}, "Invalid hf_home"),
+        ({"mode": "smoke_offline_grpo", "hf_home": "/tmp/../etc"}, "Invalid hf_home"),
+        ({"mode": "train_offline_grpo_e4b", "hf_home": "relative/hf"}, "Invalid hf_home"),
         (
             {"mode": "smoke_offline_grpo", "push_to_hub": True, "hub_model_id": "johmaru/m"},
             "smoke_offline_grpo does not support",
@@ -559,6 +563,10 @@ def test_validation_rejects_invalid_arguments(kwargs: dict[str, Any], match: str
         ["collect_student_rollouts", "--n-samples", "0"],
         ["collect_student_rollouts", "--top-p", "1.5"],
         ["collect_student_rollouts", "--run-timeout", "0"],
+        ["collect_student_rollouts", "--chat-template", "relative/template.jinja"],
+        ["collect_student_rollouts", "--hf-home", "relative/hf"],
+        ["smoke_offline_grpo", "--hf-home", "../escape"],
+        ["train_offline_grpo_e4b", "--hf-home", "relative/hf"],
         ["smoke_offline_grpo", "--max-steps", "0"],
         ["smoke_offline_grpo", "--config", "../evil.yaml"],
         ["train_offline_grpo_e4b", "--config", "bad;cmd.yaml"],
@@ -1190,6 +1198,16 @@ def test_referenced_sft_and_offline_grpo_configs_exist_and_align_with_hub_datase
     assert grpo_v2_parsed["advantage_method"] == "z_norm"
     assert grpo_v2_parsed["report_to"] == "none"
 
+    grpo_26b_cfg_path = PROJECT_ROOT.parent.parent / run_hf_job.OFFLINE_GRPO_V2_26B_CONFIG
+    assert grpo_26b_cfg_path.is_file(), f"Missing 26B Offline GRPO v2 config: {grpo_26b_cfg_path}"
+    grpo_26b_parsed = yaml.safe_load(grpo_26b_cfg_path.read_text(encoding="utf-8"))
+    assert grpo_26b_parsed["dataset"] == f"{run_hf_job.DEFAULT_HUB_TRAIN_REPO}:offline_grpo_26b_v2"
+    assert grpo_26b_parsed["model_name_or_path"] == "google/gemma-4-26B-A4B-it"
+    assert grpo_26b_parsed["expert_parallel_size"] == 1
+    assert grpo_26b_parsed["moe_balancing"] == "none"
+    assert grpo_26b_parsed["advantage_method"] == "z_norm"
+    assert grpo_26b_parsed["report_to"] == "none"
+
 
 def test_offline_grpo_v2_config_and_dataset_config_override_and_zero_secret_expansion(
     monkeypatch: pytest.MonkeyPatch,
@@ -1573,3 +1591,127 @@ def test_merge_and_push_forwards_lora_alpha_scale_and_validates() -> None:
             mode="merge_and_push",
             lora_alpha_scale=0.0,
         )
+
+
+def test_phase2_26b_rollouts_and_offline_grpo_chat_template_and_tmp_hf_home(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel_gh = "gho_P2_26B_SECRET_999"
+    sentinel_hf = "hf_P2_26B_SECRET_888"
+    monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
+    monkeypatch.setenv("HF_TOKEN", sentinel_hf)
+
+    # 1. collect_student_rollouts supports --chat-template + --hf-home (defaults preserved).
+    cmd_rollout_default = run_hf_job.build_hf_job_command(mode="collect_student_rollouts")
+    assert _extract_env_map(cmd_rollout_default)["HF_HOME"] == "/outputs/hf"
+    assert (
+        f"--chat-template {run_hf_job.THINKING_TOGGLE_TEMPLATE}" in cmd_rollout_default[-1]
+    )
+
+    cmd_rollout_26b = run_hf_job.build_hf_job_command(
+        mode="collect_student_rollouts",
+        model="google/gemma-4-26B-A4B-it",
+        served_model_name="gemma-4-26b-a4b-base",
+        chat_template=run_hf_job.GEMMA4_26B_CHAT_TEMPLATE,
+        hf_home="/tmp/hf",
+        run_id="base-26b-a4b-student",
+    )
+    assert _extract_env_map(cmd_rollout_26b)["HF_HOME"] == "/tmp/hf"
+    rollout_script = cmd_rollout_26b[-1]
+    assert "mkdir -p /tmp/hf /outputs/rollouts/base-26b-a4b-student /tmp/hf_datasets" in rollout_script
+    assert "/outputs/hf" not in rollout_script
+    assert (
+        f"--chat-template {run_hf_job.GEMMA4_26B_CHAT_TEMPLATE}" in rollout_script
+    )
+    assert "vllm serve google/gemma-4-26B-A4B-it --served-model-name gemma-4-26b-a4b-base" in rollout_script
+
+    # 2. smoke_offline_grpo with 26B v2 config + --hf-home /tmp/hf (0 GB bucket cache).
+    cmd_smoke_26b = run_hf_job.build_hf_job_command(
+        mode="smoke_offline_grpo",
+        config_path=run_hf_job.OFFLINE_GRPO_V2_26B_CONFIG,
+        hf_home="/tmp/hf",
+        max_steps=3,
+    )
+    assert _extract_env_map(cmd_smoke_26b)["HF_HOME"] == "/tmp/hf"
+    smoke_script = cmd_smoke_26b[-1]
+    assert "mkdir -p /tmp/hf /outputs/checkpoints /tmp/hf_datasets" in smoke_script
+    assert "/outputs/hf" not in smoke_script
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "offline_grpo_26b_v2")' in smoke_script
+    assert f"halo launch grpo/offline {run_hf_job.OFFLINE_GRPO_V2_26B_CONFIG} --" in smoke_script
+    assert "--model_name_or_path=google/gemma-4-26B-A4B-it" in smoke_script
+    assert "--output_dir=/outputs/checkpoints/smoke-offline-grpo-v2-gemma4-26b-a4b-lora" in smoke_script
+
+    # 3. train_offline_grpo_e4b with 26B v2 config + --hf-home /tmp/hf.
+    cmd_train_26b = run_hf_job.build_hf_job_command(
+        mode="train_offline_grpo_e4b",
+        config_path=run_hf_job.OFFLINE_GRPO_V2_26B_CONFIG,
+        hf_home="/tmp/hf",
+        merge_lora=False,
+    )
+    assert _extract_env_map(cmd_train_26b)["HF_HOME"] == "/tmp/hf"
+    train_script = cmd_train_26b[-1]
+    assert "mkdir -p /tmp/hf /outputs/checkpoints /tmp/hf_datasets" in train_script
+    assert "/outputs/hf" not in train_script
+    assert 'load_dataset_builder("johmaru/gemma-decompile-halo", "offline_grpo_26b_v2")' in train_script
+    assert "--model_name_or_path=google/gemma-4-26B-A4B-it" in train_script
+    assert "--output_dir=/outputs/checkpoints/offline-grpo-v2-gemma4-26b-a4b-lora" in train_script
+
+    # 4. Zero secret expansion across all generated argv tokens.
+    for cmd in (cmd_rollout_26b, cmd_smoke_26b, cmd_train_26b):
+        for arg in cmd:
+            assert os.path.expandvars(arg) == arg
+            assert sentinel_gh not in arg and sentinel_hf not in arg
+
+    # 5. CLI dry-run accepts --chat-template and --hf-home on collect_student_rollouts and --hf-home on offline GRPO modes.
+    for argv, expected_substrings in (
+        (
+            [
+                "collect_student_rollouts",
+                "--model",
+                "google/gemma-4-26B-A4B-it",
+                "--served-model-name",
+                "gemma-4-26b-a4b-base",
+                "--chat-template",
+                run_hf_job.GEMMA4_26B_CHAT_TEMPLATE,
+                "--hf-home",
+                "/tmp/hf",
+                "--run-id",
+                "base-26b-a4b-student",
+                "--dry-run",
+            ],
+            ("HF_HOME=/tmp/hf", "gemma4-26b-chat.jinja", "base-26b-a4b-student"),
+        ),
+        (
+            [
+                "smoke_offline_grpo",
+                "--config",
+                run_hf_job.OFFLINE_GRPO_V2_26B_CONFIG,
+                "--hf-home",
+                "/tmp/hf",
+                "--max-steps",
+                "3",
+                "--dry-run",
+            ],
+            ("HF_HOME=/tmp/hf", "offline_grpo_v2_gemma4_26b_a4b_lora.yaml", "offline_grpo_26b_v2"),
+        ),
+        (
+            [
+                "train_offline_grpo_e4b",
+                "--config",
+                run_hf_job.OFFLINE_GRPO_V2_26B_CONFIG,
+                "--hf-home",
+                "/tmp/hf",
+                "--no-merge-lora",
+                "--dry-run",
+            ],
+            ("HF_HOME=/tmp/hf", "offline_grpo_v2_gemma4_26b_a4b_lora.yaml", "google/gemma-4-26B-A4B-it"),
+        ),
+    ):
+        rc = run_hf_job.main(argv)
+        assert rc == 0
+        out = capsys.readouterr()
+        for expected in expected_substrings:
+            assert expected in out.out
+        assert sentinel_gh not in out.out and sentinel_hf not in out.out
+        assert sentinel_gh not in out.err and sentinel_hf not in out.err

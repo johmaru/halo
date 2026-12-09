@@ -51,6 +51,7 @@ EXPECTED_CONFIG_FILES: tuple[str, ...] = (
     "offline_grpo_gemma4_e4b_lora.yaml",
     "offline_grpo_v2_gemma4_e4b_lora.yaml",
     "offline_grpo_gemma4_26b_a4b_ep.yaml",
+    "offline_grpo_v2_gemma4_26b_a4b_lora.yaml",
     "env_grpo_gemma4_e4b_lora.yaml",
 )
 
@@ -65,6 +66,7 @@ DENSE_E4B_CONFIGS: tuple[str, ...] = (
 MOE_26B_CONFIGS: tuple[str, ...] = (
     "sft_gemma4_26b_a4b_ep.yaml",
     "offline_grpo_gemma4_26b_a4b_ep.yaml",
+    "offline_grpo_v2_gemma4_26b_a4b_lora.yaml",
 )
 
 
@@ -161,6 +163,8 @@ def test_all_halo_configs_share_reproducibility_and_sdpa_invariants(filename: st
     assert cfg.get("text_only_model") is not True
     if filename.startswith("sft_"):
         assert cfg["dataset"] == "johmaru/gemma-decompile-halo:sft"
+    elif filename == "offline_grpo_v2_gemma4_26b_a4b_lora.yaml":
+        assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_26b_v2"
     elif filename.startswith("offline_grpo_v2_"):
         assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_v2"
     elif filename.startswith("offline_grpo_"):
@@ -292,6 +296,7 @@ def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
         "offline_grpo_gemma4_e4b_lora.yaml",
         "offline_grpo_v2_gemma4_e4b_lora.yaml",
         "offline_grpo_gemma4_26b_a4b_ep.yaml",
+        "offline_grpo_v2_gemma4_26b_a4b_lora.yaml",
     ):
         _, cfg = _load_yaml(filename)
         assert cfg["max_prompt_length"] == 14336
@@ -299,41 +304,92 @@ def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
         assert cfg["drop_degenerate_groups"] is True
         assert cfg["loss_type"] == "dapo"
         assert cfg["remove_unused_columns"] is False
-        assert "chat_template" not in cfg
-        if filename == "offline_grpo_gemma4_e4b_lora.yaml":
-            assert cfg["model_name_or_path"] == "google/gemma-4-E4B-it"
-            assert cfg["max_completion_length"] == 8256
-            assert cfg["kl_beta"] == pytest.approx(0.04)
-            assert cfg["generate_eval_examples"] is False
-            assert "num_eval_examples" not in cfg
-        elif filename == "offline_grpo_v2_gemma4_e4b_lora.yaml":
-            assert cfg["model_name_or_path"] == "google/gemma-4-E4B-it"
-            assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_v2"
+        if filename == "offline_grpo_v2_gemma4_26b_a4b_lora.yaml":
+            assert cfg["model_name_or_path"] == "google/gemma-4-26B-A4B-it"
+            assert (
+                cfg["chat_template"]
+                == "projects/gemma_decompile/configs/halo/templates/gemma4-26b-chat.jinja"
+            )
+            assert (HALO_ROOT / cfg["chat_template"]).is_file()
+            assert cfg["force_chat_template"] is True
+            assert cfg["attn_implementation"] == "sdpa"
+            assert cfg["moe_balancing"] == "none"
+            assert cfg["expert_parallel_size"] == 1
+            assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_26b_v2"
+            assert cfg["use_peft"] is True
+            assert cfg["lora_r"] == 64
+            assert cfg["lora_alpha"] == 128
+            assert cfg["lora_dropout"] == pytest.approx(0.0)
+            assert cfg["lora_target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj"]
             assert cfg["max_completion_length"] == 8256
             assert cfg["advantage_method"] == "z_norm"
             assert cfg["best_completion_emphasis"] == pytest.approx(0.0)
             assert cfg["kl_beta"] == pytest.approx(0.05)
-            assert cfg["learning_rate"] == pytest.approx(1.5e-05)
             assert cfg["initial_min_log_prob"] == pytest.approx(-0.5)
             assert cfg["min_log_prob"] == pytest.approx(-1.8)
+            assert cfg["per_device_train_batch_size"] == 1
+            assert cfg["per_device_eval_batch_size"] == 1
+            assert cfg["gradient_accumulation_steps"] == 8
             assert cfg["num_train_epochs"] == pytest.approx(1.0)
-            assert cfg["eval_steps"] == 100
+            assert cfg["learning_rate"] == pytest.approx(1.5e-05)
+            assert cfg["weight_decay"] == pytest.approx(0.01)
+            assert cfg["lr_scheduler_type"] == "cosine"
+            assert cfg["warmup_steps"] == 8
+            assert cfg["gradient_checkpointing"] is True
+            assert cfg["gradient_checkpointing_kwargs"] == {"use_reentrant": True}
+            assert cfg["output_dir"] == "checkpoints/offline-grpo-v2-gemma4-26b-a4b-lora"
             assert cfg["save_steps"] == 100
-            assert cfg["output_dir"] == "checkpoints/offline-grpo-v2-gemma4-e4b-lora"
+            assert cfg["eval_strategy"] == "steps"
+            assert cfg["eval_steps"] == 100
+            assert cfg["save_total_limit"] == 3
+            assert cfg["save_only_model"] is True
+            assert cfg["logging_steps"] == 1
+            assert cfg["logging_first_step"] is True
+            assert cfg["report_to"] == "none"
             assert cfg["generate_eval_examples"] is False
+            assert cfg["dataloader_num_workers"] == 2
+            assert cfg["dataloader_drop_last"] is True
             assert "num_eval_examples" not in cfg
         else:
-            assert cfg["max_completion_length"] == 6144
+            assert "chat_template" not in cfg
+            if filename == "offline_grpo_gemma4_e4b_lora.yaml":
+                assert cfg["model_name_or_path"] == "google/gemma-4-E4B-it"
+                assert cfg["max_completion_length"] == 8256
+                assert cfg["kl_beta"] == pytest.approx(0.04)
+                assert cfg["generate_eval_examples"] is False
+                assert "num_eval_examples" not in cfg
+            elif filename == "offline_grpo_v2_gemma4_e4b_lora.yaml":
+                assert cfg["model_name_or_path"] == "google/gemma-4-E4B-it"
+                assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_v2"
+                assert cfg["max_completion_length"] == 8256
+                assert cfg["advantage_method"] == "z_norm"
+                assert cfg["best_completion_emphasis"] == pytest.approx(0.0)
+                assert cfg["kl_beta"] == pytest.approx(0.05)
+                assert cfg["learning_rate"] == pytest.approx(1.5e-05)
+                assert cfg["initial_min_log_prob"] == pytest.approx(-0.5)
+                assert cfg["min_log_prob"] == pytest.approx(-1.8)
+                assert cfg["num_train_epochs"] == pytest.approx(1.0)
+                assert cfg["eval_steps"] == 100
+                assert cfg["save_steps"] == 100
+                assert cfg["output_dir"] == "checkpoints/offline-grpo-v2-gemma4-e4b-lora"
+                assert cfg["generate_eval_examples"] is False
+                assert "num_eval_examples" not in cfg
+            else:
+                assert cfg["max_completion_length"] == 6144
 
 
 @pytest.mark.parametrize(
     "filename",
-    ("offline_grpo_gemma4_e4b_lora.yaml", "offline_grpo_v2_gemma4_e4b_lora.yaml"),
+    (
+        "offline_grpo_gemma4_e4b_lora.yaml",
+        "offline_grpo_v2_gemma4_e4b_lora.yaml",
+        "offline_grpo_v2_gemma4_26b_a4b_lora.yaml",
+    ),
 )
 def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs(
     filename: str,
 ) -> None:
-    """Validate every key in Offline GRPO E4B YAMLs against Halo's OfflineGRPO dataclasses."""
+    """Validate every key in Offline GRPO YAMLs against Halo's OfflineGRPO/Model/Parallelism dataclasses."""
     _, cfg = _load_yaml(filename)
 
     def _collect_dataclass_fields(rel_path: str) -> tuple[set[str], set[str], dict[str, set[str]]]:
@@ -393,6 +449,13 @@ def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs(
     assert "max_length" not in cfg, "OfflineGRPOConfig.max_length is init=False and must not be in YAML"
     assert "generate_eval_examples" in script_init
     assert "num_eval_examples" in script_init
+    assert "chat_template" in script_init
+    assert "force_chat_template" in script_init
+    assert "moe_balancing" in script_init
+    assert "expert_parallel_size" in parallel_init
+    if cfg.get("force_chat_template") is True:
+        assert cfg.get("chat_template"), f"{filename}: force_chat_template requires chat_template"
+        assert (HALO_ROOT / cfg["chat_template"]).is_file()
     if cfg.get("generate_eval_examples") is False:
         assert "num_eval_examples" not in cfg, "Halo rejects num_eval_examples when generate_eval_examples is false"
     for lit_key, valid_vals in offline_literals.items():
@@ -413,6 +476,7 @@ def test_offline_grpo_e4b_yaml_keys_validated_against_halo_offline_grpo_configs(
         "num_train_epochs",
         "gradient_accumulation_steps",
         "gradient_checkpointing",
+        "gradient_checkpointing_kwargs",
         "learning_rate",
         "weight_decay",
         "lr_scheduler_type",
@@ -513,7 +577,8 @@ def test_dense_e4b_configs_omit_moe_only_keys(filename: str) -> None:
 @pytest.mark.parametrize("filename", MOE_26B_CONFIGS)
 def test_moe_26b_configs_set_ep_and_moe_balancing_none(filename: str) -> None:
     _, cfg = _load_yaml(filename)
-    assert cfg["expert_parallel_size"] == 8
+    expected_ep = 1 if filename == "offline_grpo_v2_gemma4_26b_a4b_lora.yaml" else 8
+    assert cfg["expert_parallel_size"] == expected_ep
     assert cfg["moe_balancing"] == "none"
 
 

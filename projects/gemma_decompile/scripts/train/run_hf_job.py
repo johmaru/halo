@@ -178,6 +178,9 @@ SFT_CONFIGS: dict[str, str] = {
 }
 OFFLINE_GRPO_CONFIG = f"{LOCAL_PROJECT_DIR}/configs/halo/offline_grpo_gemma4_e4b_lora.yaml"
 OFFLINE_GRPO_V2_CONFIG = f"{LOCAL_PROJECT_DIR}/configs/halo/offline_grpo_v2_gemma4_e4b_lora.yaml"
+OFFLINE_GRPO_V2_26B_CONFIG = (
+    f"{LOCAL_PROJECT_DIR}/configs/halo/offline_grpo_v2_gemma4_26b_a4b_lora.yaml"
+)
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 DEFAULT_TIMEOUTS: dict[str, str] = {
@@ -318,8 +321,10 @@ def validate_config_path(config_path: str, *, label: str = "config_path") -> str
     return config_path
 
 
-def _load_local_yaml_defaults(config_path: str) -> tuple[str | None, str | None, str | None]:
-    """Read optional ``(hub_repo, dataset_config, output_name)`` defaults from a local Halo YAML."""
+def _load_local_yaml_defaults(
+    config_path: str,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Read optional ``(hub_repo, dataset_config, output_name, model_name_or_path)`` from a local Halo YAML."""
     candidates: list[Path] = []
     if config_path.startswith("/"):
         candidates.append(Path(config_path))
@@ -331,11 +336,11 @@ def _load_local_yaml_defaults(config_path: str) -> tuple[str | None, str | None,
 
     local_path = next((p for p in candidates if p.is_file()), None)
     if local_path is None:
-        return None, None, None
+        return None, None, None, None
 
     parsed = yaml.safe_load(local_path.read_text(encoding="utf-8"))
     if not isinstance(parsed, dict):
-        return None, None, None
+        return None, None, None, None
 
     yaml_repo: str | None = None
     yaml_cfg: str | None = None
@@ -353,7 +358,17 @@ def _load_local_yaml_defaults(config_path: str) -> tuple[str | None, str | None,
         if _SAFE_NAME_RE.fullmatch(leaf) and ".." not in leaf:
             yaml_out_name = leaf
 
-    return yaml_repo, yaml_cfg, yaml_out_name
+    yaml_model: str | None = None
+    raw_model = parsed.get("model_name_or_path")
+    if isinstance(raw_model, str) and raw_model.strip():
+        candidate_model = raw_model.strip()
+        if _HUB_REPO_RE.fullmatch(candidate_model) or (
+            _SAFE_ABS_PATH_RE.fullmatch(candidate_model)
+            and ".." not in candidate_model.split("/")
+        ):
+            yaml_model = candidate_model
+
+    return yaml_repo, yaml_cfg, yaml_out_name, yaml_model
 
 
 def validate_model_source(model: str, *, label: str) -> str:
@@ -1853,7 +1868,7 @@ def build_container_script(
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
     hub_dataset_config: str | None = None,
     config_path: str | None = None,
-    model_name_or_path: str = DEFAULT_BASE_MODEL,
+    model_name_or_path: str | None = None,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
     served_sft_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
@@ -1966,12 +1981,14 @@ def build_container_script(
     force_sdpa = flavor.startswith("rtx-pro-6000")
 
     if mode in OFFLINE_GRPO_MODES:
+        resolved_hf_home = validate_container_path(hf_home, label="hf_home")
         base_config_path = (
             validate_config_path(config_path, label="config_path")
             if config_path is not None
             else OFFLINE_GRPO_CONFIG
         )
-        yaml_repo, yaml_cfg, yaml_out_name = _load_local_yaml_defaults(base_config_path)
+        yaml_repo, yaml_cfg, yaml_out_name, yaml_model = _load_local_yaml_defaults(base_config_path)
+        resolved_model_name_or_path = model_name_or_path or yaml_model or DEFAULT_BASE_MODEL
         resolved_hub_dataset = (
             yaml_repo
             if (hub_dataset == DEFAULT_HUB_TRAIN_REPO and yaml_repo is not None)
@@ -2011,7 +2028,7 @@ def build_container_script(
         out_dir = f"{BUCKET_MOUNT}/checkpoints/{resolved_out_name}"
         launch_config_path = base_config_path
         lines: list[str] = [
-            f"mkdir -p {BUCKET_MOUNT}/hf {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
+            f"mkdir -p {shlex.quote(resolved_hf_home)} {BUCKET_MOUNT}/checkpoints /tmp/hf_datasets",
             *build_git_sync_commands(repo_url=repo_url, branch=branch),
             shlex.join(
                 build_hub_dataset_check_command(
@@ -2046,7 +2063,7 @@ def build_container_script(
             grpo_cmd = build_offline_grpo_launch_command(
                 output_dir=out_dir,
                 config_path=launch_config_path,
-                model_name_or_path=model_name_or_path,
+                model_name_or_path=resolved_model_name_or_path,
                 nproc=nproc,
                 max_steps=max_steps,
                 report_to=clean_report_to,
@@ -2062,7 +2079,7 @@ def build_container_script(
         grpo_cmd = build_offline_grpo_launch_command(
             output_dir=out_dir,
             config_path=launch_config_path,
-            model_name_or_path=model_name_or_path,
+            model_name_or_path=resolved_model_name_or_path,
             nproc=nproc,
             max_steps=None,
             report_to=clean_report_to,
@@ -2215,7 +2232,7 @@ def build_hf_job_command(
     hub_dataset: str = DEFAULT_HUB_TRAIN_REPO,
     hub_dataset_config: str | None = None,
     config_path: str | None = None,
-    model_name_or_path: str = DEFAULT_BASE_MODEL,
+    model_name_or_path: str | None = None,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
     served_sft_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
@@ -2269,6 +2286,7 @@ def build_hf_job_command(
     elif mode in OFFLINE_GRPO_MODES:
         image = train_image
         container_env = dict(DEFAULT_CONTAINER_ENV)
+        container_env["HF_HOME"] = resolved_hf_home
         clean_report_to = validate_report_to(report_to)
         default_name = (
             f"halo-e4b-smoke-offline-grpo-{flavor}"
@@ -2505,8 +2523,16 @@ def _add_offline_grpo_shared_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--model-name-or-path",
-        default=DEFAULT_BASE_MODEL,
-        help=f"Base/policy model Hub ID or container path (default: {DEFAULT_BASE_MODEL}).",
+        default=None,
+        help=(
+            "Base/policy model Hub ID or container path "
+            f"(default: inferred from --config YAML, else {DEFAULT_BASE_MODEL})."
+        ),
+    )
+    parser.add_argument(
+        "--hf-home",
+        default=DEFAULT_HF_HOME,
+        help=f"Container HF_HOME cache directory (default: {DEFAULT_HF_HOME}; pass /tmp/hf for 0 GB bucket cache).",
     )
     parser.add_argument(
         "--hub-dataset",
@@ -2783,6 +2809,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"OpenAI served model identifier for vLLM (default: {DEFAULT_VLLM_SERVED_SFT_NAME}).",
     )
     rollout_parser.add_argument(
+        "--chat-template",
+        default=THINKING_TOGGLE_TEMPLATE,
+        help=f"Container path to vLLM Jinja chat template (default: {THINKING_TOGGLE_TEMPLATE}).",
+    )
+    rollout_parser.add_argument(
+        "--hf-home",
+        default=DEFAULT_HF_HOME,
+        help=f"Container HF_HOME cache directory (default: {DEFAULT_HF_HOME}; pass /tmp/hf for 0 GB bucket cache).",
+    )
+    rollout_parser.add_argument(
         "--run-id",
         default=DEFAULT_ROLLOUT_RUN_ID,
         help=f"Output subdirectory under {BUCKET_MOUNT}/rollouts/ (default: {DEFAULT_ROLLOUT_RUN_ID}).",
@@ -2986,7 +3022,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             hub_dataset=getattr(args, "hub_dataset", DEFAULT_HUB_TRAIN_REPO),
             hub_dataset_config=getattr(args, "hub_dataset_config", None),
             config_path=getattr(args, "config", None),
-            model_name_or_path=getattr(args, "model_name_or_path", DEFAULT_BASE_MODEL),
+            model_name_or_path=getattr(args, "model_name_or_path", None),
             extra_overrides=getattr(args, "extra_override", ()),
             sft_model=getattr(args, "sft_model", DEFAULT_SFT_MODEL),
             served_sft_name=getattr(args, "served_sft_name", DEFAULT_VLLM_SERVED_SFT_NAME),
