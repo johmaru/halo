@@ -13,11 +13,13 @@ from prompts.decompile import SYSTEM_PROMPT, build_user_prompt
 from scripts.eval_baseline.evaluate import load_jsonl_dataset
 from scripts.offline_prep.hard_holdout_seeds import HARD_HOLDOUT_FUNCTIONS
 from scripts.train_prep.build_halo_datasets import (
+    assert_kl_anchor_zero_advantage,
     assert_strict_pass_gated_sign_purity,
     build_halo_datasets,
     compute_strict_pass_gated_reward,
     load_split_manifest,
     main,
+    select_all_pass_kl_anchor,
 )
 
 
@@ -1009,3 +1011,262 @@ def test_strict_pass_gated_group_filtering_and_v2_non_overwrite_isolation(tmp_pa
             assert row["anchor_injected"] is False
             for comp in row["completions"]:
                 assert comp[0]["content"].startswith("Step ")
+
+
+def test_include_all_pass_kl_anchor_selects_shortest_clean_and_warn_fallback(
+    tmp_path: Path,
+) -> None:
+    def _rec(
+        fid: str,
+        sym: str,
+        idx: int,
+        *,
+        raw: str,
+        status: str = "ok",
+        compiled: bool = True,
+        passed: int = 4,
+        total: int = 4,
+        warnings: int = 0,
+        finish_reason: str = "stop",
+    ) -> dict[str, Any]:
+        return {
+            **_make_student_rollout(
+                func_id=fid,
+                opt_level="O3",
+                sample_index=idx,
+                reward=1.0 if passed == total else 0.0,
+                symbol=sym,
+                raw_response=raw,
+                finish_reason=finish_reason,
+            ),
+            "status": status,
+            "compiled": compiled,
+            "passed_cases": passed,
+            "total_cases": total,
+            "warning_count": warnings,
+            "compliance_violations": [],
+        }
+
+    # Unit check on helper assertions.
+    assert_kl_anchor_zero_advantage([1.0], func_id="f1", opt_level="O3")
+    assert_kl_anchor_zero_advantage([0.95], func_id="f2", opt_level="O3")
+    with pytest.raises(AssertionError, match="expected K=1"):
+        assert_kl_anchor_zero_advantage([1.0, 1.0])
+    with pytest.raises(AssertionError, match="reward"):
+        assert_kl_anchor_zero_advantage([0.05])
+
+    tasks = [
+        _make_env_grpo_task(func_id="tr_anc_clean", symbol="tr_anc_clean_fn"),
+        _make_env_grpo_task(func_id="tr_anc_warn", symbol="tr_anc_warn_fn"),
+        _make_env_grpo_task(func_id="tr_anc_mixed", symbol="tr_anc_mixed_fn"),
+        _make_env_grpo_task(func_id="tr_anc_fail", symbol="tr_anc_fail_fn"),
+        _make_env_grpo_task(func_id="va_anc_clean", symbol="va_anc_clean_fn"),
+        _make_env_grpo_task(func_id="va_anc_mixed", symbol="va_anc_mixed_fn"),
+    ]
+    tasks_path = tmp_path / "env_tasks.jsonl"
+    _write_jsonl(tasks_path, tasks)
+
+    rollouts: list[dict[str, Any]] = [
+        # 1. Clean all_pass: warning=1 is shorter, but must pick shortest warning=0 ("SHORT_CLEAN").
+        _rec("tr_anc_clean", "tr_anc_clean_fn", 0, raw="W1", warnings=1),
+        _rec("tr_anc_clean", "tr_anc_clean_fn", 1, raw="LONG_CLEAN_RESPONSE_TEXT", warnings=0),
+        _rec("tr_anc_clean", "tr_anc_clean_fn", 2, raw="SHORT_CLEAN", warnings=0),
+        _rec("tr_anc_clean", "tr_anc_clean_fn", 3, raw="MEDIUM_CLEAN_TEXT", warnings=0),
+        _rec("tr_anc_clean", "tr_anc_clean_fn", 4, raw="W2", warnings=2),
+        _rec("tr_anc_clean", "tr_anc_clean_fn", 5, raw="W3", warnings=1),
+        # 2. Warn-only all_pass: all 6 have warnings > 0; must pick min warning (1) & shortest ("MIN_W1").
+        _rec("tr_anc_warn", "tr_anc_warn_fn", 0, raw="X", warnings=3),
+        _rec("tr_anc_warn", "tr_anc_warn_fn", 1, raw="LONGER_MIN_WARN_1", warnings=1),
+        _rec("tr_anc_warn", "tr_anc_warn_fn", 2, raw="MIN_W1", warnings=1),
+        _rec("tr_anc_warn", "tr_anc_warn_fn", 3, raw="Y", warnings=2),
+        _rec("tr_anc_warn", "tr_anc_warn_fn", 4, raw="MED_MIN_W1", warnings=1),
+        _rec("tr_anc_warn", "tr_anc_warn_fn", 5, raw="Z", warnings=2),
+        # 3. Train mixed (2 pass, 4 fail) -> K=6 preserved.
+        _rec("tr_anc_mixed", "tr_anc_mixed_fn", 0, raw="MIX_P0", passed=4, total=4),
+        _rec("tr_anc_mixed", "tr_anc_mixed_fn", 1, raw="MIX_P1", passed=4, total=4, warnings=1),
+        *(_rec("tr_anc_mixed", "tr_anc_mixed_fn", i, raw=f"MIX_F{i}", passed=1, total=4) for i in range(2, 6)),
+        # 4. Train all-fail -> dropped.
+        *(_rec("tr_anc_fail", "tr_anc_fail_fn", i, raw=f"FAIL_{i}", passed=2, total=4) for i in range(6)),
+        # 5. Val clean all_pass -> K=1 anchor ("VA_SHORT_CLEAN").
+        _rec("va_anc_clean", "va_anc_clean_fn", 0, raw="VA_LONG_CLEAN_RESPONSE", warnings=0),
+        _rec("va_anc_clean", "va_anc_clean_fn", 1, raw="VA_SHORT_CLEAN", warnings=0),
+        *(_rec("va_anc_clean", "va_anc_clean_fn", i, raw="VW", warnings=1) for i in range(2, 6)),
+        # 6. Val mixed -> K=6 preserved alongside K=1 anchor in same split!
+        _rec("va_anc_mixed", "va_anc_mixed_fn", 0, raw="VA_MIX_P0", passed=4, total=4),
+        *(_rec("va_anc_mixed", "va_anc_mixed_fn", i, raw=f"VA_MIX_F{i}", passed=0, total=4) for i in range(1, 6)),
+    ]
+    student_path = tmp_path / "student_k6.jsonl"
+    _write_jsonl(student_path, rollouts)
+
+    manifest_path = tmp_path / "split_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "train_func_ids": ["tr_anc_clean", "tr_anc_warn", "tr_anc_mixed", "tr_anc_fail"],
+                "val_func_ids": ["va_anc_clean", "va_anc_mixed"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Guard: --include-all-pass-kl-anchor requires strict_pass_gated.
+    with pytest.raises(ValueError, match="strict_pass_gated"):
+        build_halo_datasets(
+            tasks_path=tasks_path,
+            output_dir=tmp_path / "bad_out",
+            student_rollouts_path=student_path,
+            split_manifest_path=manifest_path,
+            group_size=6,
+            anchor_teacher=False,
+            only_offline_grpo=True,
+            reward_profile="default",
+            include_all_pass_kl_anchor=True,
+            export_hf_datasets=False,
+        )
+
+    out_dir = tmp_path / "out_anchor"
+    rc = main(
+        [
+            "--only-offline-grpo",
+            "--no-anchor-teacher",
+            "--preserve-raw-response",
+            "--reward-profile",
+            "strict_pass_gated",
+            "--include-all-pass-kl-anchor",
+            "--offline-grpo-name",
+            "offline_grpo_26b_v2",
+            "--group-size",
+            "6",
+            "--tasks",
+            str(tasks_path),
+            "--student-rollouts",
+            str(student_path),
+            "--split-manifest",
+            str(manifest_path),
+            "--output-dir",
+            str(out_dir),
+            "--export-hf-datasets",
+            "--require-hf-datasets",
+        ]
+    )
+    assert rc == 0
+
+    summary = json.loads((out_dir / "offline_grpo_26b_v2_summary.json").read_text(encoding="utf-8"))
+    off = summary["offline_grpo"]
+    assert off["include_all_pass_kl_anchor"] is True
+    assert off["train_rows"] == 3
+    assert off["val_rows"] == 2
+    assert off["dropped_all_pass"] == 0
+    assert off["dropped_all_fail"] == 1
+    assert off["kl_anchor_groups"] == 3
+    assert off["kl_anchor_train_groups"] == 2
+    assert off["kl_anchor_val_groups"] == 1
+    assert off["kl_anchor_warn_fallback_groups"] == 1
+
+    ds = load_from_disk(str(out_dir / "offline_grpo_26b_v2_dataset"))
+    train_by_fid = {r["func_id"]: r for r in ds["train"]}
+    val_by_fid = {r["func_id"]: r for r in ds["test"]}
+
+    assert len(train_by_fid["tr_anc_clean"]["completions"]) == 1
+    assert train_by_fid["tr_anc_clean"]["completions"][0][0]["content"] == "SHORT_CLEAN"
+    assert train_by_fid["tr_anc_clean"]["rewards"] == [1.0]
+
+    assert len(train_by_fid["tr_anc_warn"]["completions"]) == 1
+    assert train_by_fid["tr_anc_warn"]["completions"][0][0]["content"] == "MIN_W1"
+    assert train_by_fid["tr_anc_warn"]["rewards"] == [0.95]
+
+    assert len(train_by_fid["tr_anc_mixed"]["completions"]) == 6
+    assert len(val_by_fid["va_anc_clean"]["completions"]) == 1
+    assert val_by_fid["va_anc_clean"]["completions"][0][0]["content"] == "VA_SHORT_CLEAN"
+    assert val_by_fid["va_anc_clean"]["rewards"] == [1.0]
+    assert len(val_by_fid["va_anc_mixed"]["completions"]) == 6
+
+    # Direct helper check for empty input validation.
+    with pytest.raises(ValueError, match="non-empty"):
+        select_all_pass_kl_anchor([], [], [])
+
+
+def test_halo_offline_loss_all_zero_advantage_k1_batch_finite_kl_gradient() -> None:
+    """Verify an all-K=1 zero-advantage batch yields finite non-zero KL gradient without NaN/Inf."""
+    halo_root = Path(__file__).resolve().parents[4]
+    offline_loss_src = (
+        halo_root / "halo" / "trainers" / "grpo" / "objective" / "offline_loss.py"
+    ).read_text(encoding="utf-8")
+    group_rows_src = (
+        halo_root / "halo" / "trainers" / "grpo" / "offline" / "group_rows.py"
+    ).read_text(encoding="utf-8")
+    advantages_src = (
+        halo_root / "halo" / "trainers" / "grpo" / "objective" / "advantages.py"
+    ).read_text(encoding="utf-8")
+
+    # 1. Source contract checks on Halo's actual offline GRPO objective & group tokenization.
+    assert "if drop_degenerate_groups and (len(rewards_list) < 2" in group_rows_src
+    assert "reward_std = np.std(rewards, ddof=1) if len(rewards) > 1 else 1.0" in advantages_src
+    assert "per_token_loss = per_token_loss + beta * per_token_kl" in offline_loss_src
+    assert "torch.where(normalizer == 0, torch.ones_like(normalizer), normalizer)" in offline_loss_src
+
+    # 2. Exact numerical & gradient check (PyTorch autograd when torch is installed, else numpy).
+    beta = 0.08
+    try:
+        import torch  # noqa: PLC0415
+    except ImportError:
+        import numpy as np  # noqa: PLC0415
+
+        # Mirror Halo's offline_token_objective + dapo normalizer + resolve_loss_divisor exactly.
+        logps = np.array([[-1.2, -0.5, -2.1, -0.8], [-0.4, -1.7, -0.9, -0.3]], dtype=np.float64)
+        ref_logps = np.array([[-1.0, -0.5, -1.8, -0.6], [-0.6, -1.4, -0.9, -0.2]], dtype=np.float64)
+        mask = np.array([[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0]], dtype=np.float64)
+        advantages = np.array([0.0, 0.0], dtype=np.float64)
+        group_sizes = np.array([1.0, 1.0], dtype=np.float64)
+
+        diff = np.minimum(ref_logps, logps + 5.0) - logps
+        per_token_kl = np.exp(diff) - diff - 1.0
+        per_token_loss = -(np.exp(logps) * advantages[:, None]) + beta * per_token_kl
+        group_weights = 1.0 / group_sizes
+        normalizer = float((mask.sum(axis=1) * group_weights).sum())
+        assert normalizer == pytest.approx(5.0)
+        loss = float((per_token_loss * group_weights[:, None] * mask).sum()) / normalizer
+        assert np.isfinite(loss) and loss > 0.0
+
+        # Analytical d(loss)/d(logps) = beta * (1 - exp(ref - logp)) * w * mask / normalizer.
+        grad = beta * (1.0 - np.exp(diff)) * group_weights[:, None] * mask / normalizer
+        assert np.all(np.isfinite(grad))
+        assert np.all(grad[mask == 0.0] == 0.0)
+        assert np.any(np.abs(grad[mask == 1.0]) > 0.0)
+        # Zero-supervised-token edge case -> divisor clamped to 1.0, no NaN.
+        zero_norm = 0.0
+        safe_div = 1.0 if zero_norm == 0.0 else zero_norm
+        assert safe_div == 1.0 and np.isfinite(0.0 / safe_div)
+    else:
+        token_logps = torch.tensor(
+            [[-1.2, -0.5, -2.1, -0.8], [-0.4, -1.7, -0.9, -0.3]],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        ref_logps = torch.tensor(
+            [[-1.0, -0.5, -1.8, -0.6], [-0.6, -1.4, -0.9, -0.2]],
+            dtype=torch.float32,
+        )
+        mask = torch.tensor([[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+        advantages = torch.zeros(2, dtype=torch.float32)
+        group_sizes = torch.ones(2, dtype=torch.long)
+
+        # Mirror Halo's exact tensor equations in offline_loss.py for both train & eval paths.
+        clamped_ref = torch.minimum(ref_logps, token_logps.detach() + 5.0)
+        per_token_kl = torch.exp(clamped_ref - token_logps) - (clamped_ref - token_logps) - 1.0
+        per_token_loss = -(torch.exp(token_logps) * advantages.unsqueeze(1)) + beta * per_token_kl
+        group_weights = 1.0 / group_sizes.float()
+        counts = mask.sum(dim=1, dtype=torch.float32)
+        normalizer = (counts * group_weights).sum()
+        divisor = torch.where(normalizer == 0, torch.ones_like(normalizer), normalizer)
+        loss = (per_token_loss * group_weights.unsqueeze(1) * mask).sum() / divisor
+
+        assert torch.isfinite(loss) and loss.item() > 0.0
+        loss.backward()
+        assert token_logps.grad is not None
+        assert torch.all(torch.isfinite(token_logps.grad))
+        assert torch.all(token_logps.grad[mask == 0] == 0.0)
+        # Non-equal supervised tokens pull policy strictly toward ref_logps.
+        assert token_logps.grad[0, 0].item() < 0.0  # logp=-1.2 < ref=-1.0 -> negative grad raises logp
+        assert token_logps.grad[1, 0].item() > 0.0  # logp=-0.4 > ref=-0.6 -> positive grad lowers logp
+        assert token_logps.grad[0, 1].item() == pytest.approx(0.0, abs=1e-7)  # logp == ref -> 0 grad

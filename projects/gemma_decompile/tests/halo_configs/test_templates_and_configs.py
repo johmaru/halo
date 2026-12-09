@@ -301,7 +301,10 @@ def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
         _, cfg = _load_yaml(filename)
         assert cfg["max_prompt_length"] == 14336
         assert cfg["use_chunked_grpo_logprobs"] is True
-        assert cfg["drop_degenerate_groups"] is True
+        if filename == "offline_grpo_v2_gemma4_26b_a4b_lora.yaml":
+            assert cfg["drop_degenerate_groups"] is False
+        else:
+            assert cfg["drop_degenerate_groups"] is True
         assert cfg["loss_type"] == "dapo"
         assert cfg["remove_unused_columns"] is False
         if filename == "offline_grpo_v2_gemma4_26b_a4b_lora.yaml":
@@ -324,24 +327,24 @@ def test_offline_grpo_configs_token_limits_and_stability_flags() -> None:
             assert cfg["max_completion_length"] == 8256
             assert cfg["advantage_method"] == "z_norm"
             assert cfg["best_completion_emphasis"] == pytest.approx(0.0)
-            assert cfg["kl_beta"] == pytest.approx(0.05)
+            assert cfg["kl_beta"] == pytest.approx(0.08)
             assert cfg["initial_min_log_prob"] == pytest.approx(-0.5)
             assert cfg["min_log_prob"] == pytest.approx(-1.8)
             assert cfg["per_device_train_batch_size"] == 1
             assert cfg["per_device_eval_batch_size"] == 1
             assert cfg["gradient_accumulation_steps"] == 8
             assert cfg["num_train_epochs"] == pytest.approx(1.0)
-            assert cfg["learning_rate"] == pytest.approx(1.5e-05)
+            assert cfg["learning_rate"] == pytest.approx(1.0e-05)
             assert cfg["weight_decay"] == pytest.approx(0.01)
             assert cfg["lr_scheduler_type"] == "cosine"
             assert cfg["warmup_steps"] == 8
             assert cfg["gradient_checkpointing"] is True
             assert cfg["gradient_checkpointing_kwargs"] == {"use_reentrant": True}
             assert cfg["output_dir"] == "checkpoints/offline-grpo-v2-gemma4-26b-a4b-lora"
-            assert cfg["save_steps"] == 100
+            assert cfg["save_steps"] == 120
             assert cfg["eval_strategy"] == "steps"
-            assert cfg["eval_steps"] == 100
-            assert cfg["save_total_limit"] == 3
+            assert cfg["eval_steps"] == 120
+            assert cfg["save_total_limit"] == 5
             assert cfg["save_only_model"] is True
             assert cfg["logging_steps"] == 1
             assert cfg["logging_first_step"] is True

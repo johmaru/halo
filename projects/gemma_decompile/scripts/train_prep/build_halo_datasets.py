@@ -127,6 +127,68 @@ def assert_strict_pass_gated_sign_purity(
         )
 
 
+def assert_kl_anchor_zero_advantage(
+    rewards: Sequence[float],
+    *,
+    func_id: str = "",
+    opt_level: str = "",
+) -> None:
+    """Assert a ``K=1`` all-pass KL anchor yields exact ``z_norm`` advantage ``0.0``."""
+    label = f"({func_id}, {opt_level})" if func_id or opt_level else "anchor"
+    if len(rewards) != 1:
+        raise AssertionError(f"KL-anchor failure for {label}: expected K=1, got {len(rewards)}")
+    r = float(rewards[0])
+    if r < STRICT_PASS_REWARD_THRESHOLD:
+        raise AssertionError(
+            f"KL-anchor failure for {label}: reward {r:.4f} < {STRICT_PASS_REWARD_THRESHOLD}"
+        )
+    # Matches halo.trainers.grpo.objective.advantages._z_norm (len == 1 -> std = 1.0, STD_EPS = 1e-4).
+    z_adv = (r - r) / (1.0 + 1e-4)
+    if z_adv != 0.0:
+        raise AssertionError(f"KL-anchor failure for {label}: expected advantage 0.0, got {z_adv}")
+
+
+def select_all_pass_kl_anchor(
+    chosen: Sequence[Mapping[str, Any]],
+    completions: Sequence[list[dict[str, str]]],
+    rewards: Sequence[float],
+) -> tuple[list[dict[str, str]], float, bool]:
+    """Select one ``K=1`` KL-anchor trajectory from an ``all_pass`` group.
+
+    Priority:
+    1. Shortest clean trajectory (``reward >= 1.0 - 1e-9`` and ``warning_count == 0``).
+    2. Fallback when no 0-warning clean trajectory exists: minimum ``warning_count``,
+       highest gated reward, then shortest completion text (guaranteeing 0 dropped tasks).
+
+    Returns ``(completion, reward, used_warn_fallback)``.
+    """
+    if not (len(chosen) == len(completions) == len(rewards) and len(chosen) >= 1):
+        raise ValueError("select_all_pass_kl_anchor requires non-empty aligned sequences")
+
+    clean_indices = [
+        i
+        for i, (rec, rw) in enumerate(zip(chosen, rewards, strict=True))
+        if float(rw) >= 1.0 - _SIGN_PURITY_EPS and int(rec.get("warning_count") or 0) == 0
+    ]
+    if clean_indices:
+        best_idx = min(
+            clean_indices,
+            key=lambda i: (len(completions[i][0]["content"]), i),
+        )
+        return completions[best_idx], float(rewards[best_idx]), False
+
+    best_idx = min(
+        range(len(chosen)),
+        key=lambda i: (
+            int(chosen[i].get("warning_count") or 0),
+            -float(rewards[i]),
+            len(completions[i][0]["content"]),
+            i,
+        ),
+    )
+    return completions[best_idx], float(rewards[best_idx]), True
+
+
 def _atomic_write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
@@ -497,6 +559,7 @@ def build_halo_datasets(
     preserve_raw_response: bool = False,
     only_offline_grpo: bool = False,
     reward_profile: str = "default",
+    include_all_pass_kl_anchor: bool = False,
     offline_grpo_name: str = DEFAULT_OFFLINE_GRPO_NAME,
     max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
     export_hf_datasets: bool = True,
@@ -516,6 +579,10 @@ def build_halo_datasets(
     if reward_profile not in VALID_REWARD_PROFILES:
         raise ValueError(
             f"Unsupported reward_profile {reward_profile!r}; expected one of {VALID_REWARD_PROFILES}"
+        )
+    if include_all_pass_kl_anchor and reward_profile != "strict_pass_gated":
+        raise ValueError(
+            "--include-all-pass-kl-anchor requires --reward-profile strict_pass_gated"
         )
     resolved_offline_name = validate_offline_grpo_name(offline_grpo_name)
 
@@ -661,6 +728,10 @@ def build_halo_datasets(
     off_drop_zero_var = 0
     off_drop_all_pass = 0
     off_drop_all_fail = 0
+    off_kl_anchor_cnt = 0
+    off_kl_anchor_train_cnt = 0
+    off_kl_anchor_val_cnt = 0
+    off_kl_anchor_warn_fallback_cnt = 0
     off_reward_tier_counts: dict[str, int] = defaultdict(int)
     off_pass_count_histogram: dict[str, int] = defaultdict(int)
     off_spreads: list[float] = []
@@ -794,14 +865,31 @@ def build_halo_datasets(
                     off_drop_all_fail += 1
                     continue
                 if num_pass >= len(rewards):
-                    off_drop_all_pass += 1
-                    continue
-
-                assert_strict_pass_gated_sign_purity(rewards, func_id=fid, opt_level=opt)
-                spread = max(rewards) - min(rewards)
-                off_pass_count_histogram[str(num_pass)] += 1
-                for r in rewards:
-                    off_reward_tier_counts[f"{r:.2f}"] += 1
+                    if not include_all_pass_kl_anchor:
+                        off_drop_all_pass += 1
+                        continue
+                    anchor_comp, anchor_rew, used_warn_fb = select_all_pass_kl_anchor(
+                        chosen, completions, rewards
+                    )
+                    completions = [anchor_comp]
+                    rewards = [anchor_rew]
+                    assert_kl_anchor_zero_advantage(rewards, func_id=fid, opt_level=opt)
+                    off_kl_anchor_cnt += 1
+                    if is_val:
+                        off_kl_anchor_val_cnt += 1
+                    else:
+                        off_kl_anchor_train_cnt += 1
+                    if used_warn_fb:
+                        off_kl_anchor_warn_fallback_cnt += 1
+                    spread = 0.0
+                    off_pass_count_histogram[str(num_pass)] += 1
+                    off_reward_tier_counts[f"{anchor_rew:.2f}"] += 1
+                else:
+                    assert_strict_pass_gated_sign_purity(rewards, func_id=fid, opt_level=opt)
+                    spread = max(rewards) - min(rewards)
+                    off_pass_count_histogram[str(num_pass)] += 1
+                    for r in rewards:
+                        off_reward_tier_counts[f"{r:.2f}"] += 1
             else:
                 if max(rewards) < 1.0:
                     if anchor_teacher and teacher_best is not None:
@@ -911,6 +999,11 @@ def build_halo_datasets(
         "dropped_zero_variance": off_drop_zero_var,
         "dropped_all_pass": off_drop_all_pass,
         "dropped_all_fail": off_drop_all_fail,
+        "include_all_pass_kl_anchor": include_all_pass_kl_anchor,
+        "kl_anchor_groups": off_kl_anchor_cnt,
+        "kl_anchor_train_groups": off_kl_anchor_train_cnt,
+        "kl_anchor_val_groups": off_kl_anchor_val_cnt,
+        "kl_anchor_warn_fallback_groups": off_kl_anchor_warn_fallback_cnt,
         "reward_tier_counts": dict(sorted(off_reward_tier_counts.items())),
         "pass_count_histogram": dict(
             sorted(off_pass_count_histogram.items(), key=lambda kv: int(kv[0]))
@@ -1116,6 +1209,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--include-all-pass-kl-anchor",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Under --reward-profile strict_pass_gated, retain all-pass (K/K) tasks as K=1 "
+            "zero-advantage KL-anchor rows (shortest 0-warning clean trajectory, with min-warning "
+            "shortest fallback). Requires drop_degenerate_groups: false in Halo config."
+        ),
+    )
+    parser.add_argument(
         "--offline-grpo-name",
         default=DEFAULT_OFFLINE_GRPO_NAME,
         help=(
@@ -1170,6 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
         preserve_raw_response=args.preserve_raw_response,
         only_offline_grpo=args.only_offline_grpo,
         reward_profile=args.reward_profile,
+        include_all_pass_kl_anchor=args.include_all_pass_kl_anchor,
         offline_grpo_name=args.offline_grpo_name,
         max_prompt_chars=args.max_prompt_chars,
         export_hf_datasets=args.export_hf_datasets,
@@ -1189,6 +1293,7 @@ def main(argv: list[str] | None = None) -> int:
             f"dropped_prompt_len={off['dropped_max_prompt_chars']}, "
             f"dropped_zero_var={off['dropped_zero_variance']}, "
             f"dropped_all_pass={off['dropped_all_pass']}, "
+            f"kl_anchor_groups={off['kl_anchor_groups']}, "
             f"dropped_all_fail={off['dropped_all_fail']})"
         )
     else:

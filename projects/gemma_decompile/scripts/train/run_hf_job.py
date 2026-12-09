@@ -2071,7 +2071,9 @@ def build_container_script(
                 force_sdpa=force_sdpa,
                 extra_overrides=extra_overrides,
             )
+            lines.append("df -h /tmp /outputs || true")
             lines.append(shlex.join(grpo_cmd))
+            lines.append("df -h /tmp /outputs || true")
             lines.append(build_resolve_latest_checkpoint_line(out_dir))
             lines.append('echo "Smoke Offline GRPO checkpoint verified at ${LATEST_CKPT}"')
             return "\n".join(lines)
