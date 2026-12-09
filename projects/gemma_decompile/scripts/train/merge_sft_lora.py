@@ -13,11 +13,18 @@ Example:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+try:
+    from .fold_lora_local import prepare_scaled_adapter, validate_alpha_scale
+except ImportError:  # pragma: no cover - direct script execution
+    from fold_lora_local import prepare_scaled_adapter, validate_alpha_scale
 
 _VALID_DTYPES: tuple[str, ...] = ("bfloat16", "float16", "float32")
 _DEFAULT_HALO_DIR: Path = Path(__file__).resolve().parents[4]
@@ -162,6 +169,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep normalization parameters in fp32.",
     )
     parser.add_argument(
+        "--lora-alpha-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Optional multiplicative scale applied to adapter_config.json lora_alpha in a "
+            "temporary staged copy before calling Halo merge_peft_adapters.py (default: 1.0)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print resolved Halo merge command and exit without running.",
@@ -172,6 +188,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for merging SFT LoRA adapters before GRPO training or vLLM serving."""
     args = build_parser().parse_args(argv)
+    alpha_scale = validate_alpha_scale(args.lora_alpha_scale)
     resolved_adapter_dir = args.adapter_dir
     if not args.dry_run:
         resolved_adapter_dir = resolve_adapter_dir(args.adapter_dir)
@@ -181,20 +198,43 @@ def main(argv: list[str] | None = None) -> int:
         except FileNotFoundError:
             resolved_adapter_dir = args.adapter_dir
 
-    cmd, env = build_merge_command(
-        adapter_dir=resolved_adapter_dir,
-        output_dir=args.output_dir,
-        halo_dir=args.halo_dir,
-        dtype=args.dtype,
-        device_map=args.device_map,
-        streaming=args.streaming,
-        fp32_norms=args.fp32_norms,
-    )
-    if args.dry_run:
-        print("DRY-RUN command:", " ".join(cmd))  # noqa: T201
-        return 0
+    with contextlib.ExitStack() as stack:
+        merge_adapter_dir = resolved_adapter_dir
+        if alpha_scale != 1.0:
+            if args.dry_run:
+                print(  # noqa: T201
+                    f"DRY-RUN note: would stage scaled adapter copy (lora_alpha_scale={alpha_scale}) "
+                    f"from {resolved_adapter_dir}"
+                )
+            else:
+                tmp_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="scaled_lora_")))
+                staged_dir = tmp_root / "adapter"
+                meta = prepare_scaled_adapter(
+                    adapter_dir=resolved_adapter_dir,
+                    output_dir=staged_dir,
+                    alpha_scale=alpha_scale,
+                )
+                print(  # noqa: T201
+                    f"Staged scaled adapter at {staged_dir}: "
+                    f"lora_alpha {meta['original_lora_alpha']} -> {meta['lora_alpha']} "
+                    f"(r={meta['r']}, scale={alpha_scale})"
+                )
+                merge_adapter_dir = staged_dir
 
-    subprocess.run(cmd, env=env, check=True)
+        cmd, env = build_merge_command(
+            adapter_dir=merge_adapter_dir,
+            output_dir=args.output_dir,
+            halo_dir=args.halo_dir,
+            dtype=args.dtype,
+            device_map=args.device_map,
+            streaming=args.streaming,
+            fp32_norms=args.fp32_norms,
+        )
+        if args.dry_run:
+            print("DRY-RUN command:", " ".join(cmd))  # noqa: T201
+            return 0
+
+        subprocess.run(cmd, env=env, check=True)
     verify_merged_checkpoint(args.output_dir)
     print(f"Verified standalone merged checkpoint at: {args.output_dir}")  # noqa: T201
     return 0

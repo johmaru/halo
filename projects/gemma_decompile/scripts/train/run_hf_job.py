@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shlex
 import subprocess
@@ -116,6 +117,34 @@ DEFAULT_VLLM_PORT = 8000
 THINKING_TOGGLE_TEMPLATE = (
     f"{REMOTE_PROJECT_DIR}/configs/halo/templates/gemma4-text-thinking-toggle.jinja"
 )
+GEMMA4_26B_CHAT_TEMPLATE = (
+    f"{REMOTE_PROJECT_DIR}/configs/halo/templates/gemma4-26b-chat.jinja"
+)
+DEFAULT_HF_HOME = f"{BUCKET_MOUNT}/hf"
+DEFAULT_LORA_SWEEP_RUN_ID = "grpo-v2-lora-sweep"
+DEFAULT_LORA_SWEEP_MAX_RANK = 64
+DEFAULT_LORA_SWEEP_CANDIDATES: tuple[tuple[str, str, float], ...] = (
+    (
+        "ckpt200",
+        f"{BUCKET_MOUNT}/checkpoints/offline-grpo-v2-gemma4-e4b-lora/checkpoint-200",
+        1.0,
+    ),
+    (
+        "ckpt200_a05",
+        f"{BUCKET_MOUNT}/checkpoints/offline-grpo-v2-gemma4-e4b-lora/checkpoint-200",
+        0.5,
+    ),
+    (
+        "ckpt277_a05",
+        f"{BUCKET_MOUNT}/checkpoints/offline-grpo-v2-gemma4-e4b-lora/checkpoint-277",
+        0.5,
+    ),
+    (
+        "ckpt277_a035",
+        f"{BUCKET_MOUNT}/checkpoints/offline-grpo-v2-gemma4-e4b-lora/checkpoint-277",
+        0.35,
+    ),
+)
 VLLM_IMAGE_BASE_PYTHONPATH = "/opt/vllm_patches:/opt/nccl_compat"
 HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
     ".tmp*",
@@ -125,12 +154,15 @@ HUB_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
     "*/.fuse_hidden*",
 )
 
-VLLM_MODES: frozenset[str] = frozenset({"eval_holdout", "collect_student_rollouts"})
+VLLM_MODES: frozenset[str] = frozenset(
+    {"eval_holdout", "eval_lora_sweep", "collect_student_rollouts"}
+)
 OFFLINE_GRPO_MODES: frozenset[str] = frozenset({"smoke_offline_grpo", "train_offline_grpo_e4b"})
 VALID_MODES: tuple[str, ...] = (
     "smoke_sft",
     "train_sft_e4b",
     "eval_holdout",
+    "eval_lora_sweep",
     "collect_student_rollouts",
     "smoke_offline_grpo",
     "train_offline_grpo_e4b",
@@ -152,6 +184,7 @@ DEFAULT_TIMEOUTS: dict[str, str] = {
     "smoke_sft": "30m",
     "train_sft_e4b": "4h",
     "eval_holdout": "1h",
+    "eval_lora_sweep": "90m",
     "collect_student_rollouts": "2h",
     "smoke_offline_grpo": "30m",
     "train_offline_grpo_e4b": "4h",
@@ -337,8 +370,58 @@ def validate_model_source(model: str, *, label: str) -> str:
 def validate_timeout(timeout: str) -> str:
     """Validate an HF Jobs timeout duration such as ``30m`` or ``4h``."""
     if not _TIMEOUT_RE.fullmatch(timeout):
-        raise ValueError(f"Invalid timeout {timeout!r}; expected e.g. '30m', '2h', '6h'")
+        raise ValueError(f"Invalid timeout {timeout!r}; expected e.g. '30m', '90m', '2h', '6h'")
     return timeout
+
+
+def validate_lora_alpha_scale(scale: float) -> float:
+    """Validate a multiplicative LoRA alpha scale factor (finite and strictly positive)."""
+    if not isinstance(scale, (int, float)) or isinstance(scale, bool):
+        raise ValueError(f"lora_alpha_scale must be numeric, got {scale!r}")
+    val = float(scale)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"lora_alpha_scale must be finite and > 0, got {scale!r}")
+    return val
+
+
+def parse_lora_sweep_candidate(spec: str) -> tuple[str, str, float]:
+    """Parse ``tag=/path/to/adapter[@scale]`` into ``(tag, adapter_dir, alpha_scale)``."""
+    if "=" not in spec:
+        raise ValueError(
+            f"Invalid --candidate {spec!r}; expected 'tag=/container/adapter/path[@scale]'"
+        )
+    raw_tag, raw_rest = spec.split("=", 1)
+    if "@" in raw_rest:
+        raw_path, raw_scale = raw_rest.rsplit("@", 1)
+        try:
+            scale = validate_lora_alpha_scale(float(raw_scale))
+        except ValueError as exc:
+            raise ValueError(f"Invalid scale in --candidate {spec!r}: {exc}") from exc
+    else:
+        raw_path = raw_rest
+        scale = 1.0
+    tag = validate_safe_name(raw_tag.strip(), label="candidate tag")
+    adapter_dir = validate_container_path(raw_path.strip(), label="candidate adapter_dir")
+    return (tag, adapter_dir, scale)
+
+
+def validate_lora_sweep_candidates(
+    candidates: Sequence[tuple[str, str, float]],
+) -> list[tuple[str, str, float]]:
+    """Validate a non-empty list of unique ``(tag, adapter_dir, alpha_scale)`` sweep candidates."""
+    if not candidates:
+        raise ValueError("eval_lora_sweep requires at least one candidate")
+    validated: list[tuple[str, str, float]] = []
+    seen_tags: set[str] = set()
+    for tag, adapter_dir, scale in candidates:
+        clean_tag = validate_safe_name(tag, label="candidate tag")
+        if clean_tag in seen_tags:
+            raise ValueError(f"Duplicate candidate tag in eval_lora_sweep: {clean_tag!r}")
+        seen_tags.add(clean_tag)
+        clean_dir = validate_container_path(adapter_dir, label="candidate adapter_dir")
+        clean_scale = validate_lora_alpha_scale(scale)
+        validated.append((clean_tag, clean_dir, clean_scale))
+    return validated
 
 
 def validate_report_to(report_to: str) -> str:
@@ -594,14 +677,16 @@ def build_merge_lora_command(
     output_dir: str,
     dtype: str = "bfloat16",
     streaming: bool = True,
+    lora_alpha_scale: float = 1.0,
 ) -> list[str]:
-    """Build the in-container ``merge_sft_lora.py`` command for Stage-1 LoRA merging.
+    """Build the in-container ``merge_sft_lora.py`` command for Stage-1/Stage-2 LoRA merging.
 
     Defaults to ``--streaming`` so Halo folds LoRA weights shard-by-shard using only a zero-RAM
     meta shell (avoiding full-model RAM spikes and sub-model attention quirks).
     """
     if dtype not in VALID_MERGE_DTYPES:
         raise ValueError(f"Unsupported merge dtype {dtype!r}; expected one of {VALID_MERGE_DTYPES}")
+    scale = validate_lora_alpha_scale(lora_alpha_scale)
     cmd = [
         "python",
         f"{REMOTE_PROJECT_DIR}/scripts/train/merge_sft_lora.py",
@@ -616,6 +701,8 @@ def build_merge_lora_command(
     ]
     if streaming:
         cmd.append("--streaming")
+    if scale != 1.0:
+        cmd.extend(["--lora-alpha-scale", f"{scale:g}"])
     return cmd
 
 
@@ -687,6 +774,7 @@ def build_local_merge_and_export_lines(
     merged_name: str,
     dtype: str = "bfloat16",
     streaming: bool = True,
+    lora_alpha_scale: float = 1.0,
     push_to_hub: bool = False,
     hub_model_id: str | None = None,
     commit_message: str = "Upload merged Gemma-4 E4B checkpoint from HF Jobs",
@@ -708,6 +796,7 @@ def build_local_merge_and_export_lines(
         output_dir=local_merged_dir,
         dtype=dtype,
         streaming=streaming,
+        lora_alpha_scale=lora_alpha_scale,
     )
     merge_line = shlex.join(merge_cmd).replace("__LATEST_CKPT__", '"${LATEST_CKPT}"')
     lines: list[str] = [
@@ -778,10 +867,16 @@ def build_vllm_serve_command(
     chat_template: str = THINKING_TOGGLE_TEMPLATE,
     dtype: str = "bfloat16",
     tensor_parallel_size: int = 1,
+    enable_lora: bool = False,
+    max_lora_rank: int | None = None,
+    max_loras: int | None = None,
+    max_cpu_loras: int | None = None,
+    lora_modules: Sequence[tuple[str, str]] = (),
 ) -> list[str]:
-    """Build a ``vllm serve`` command configured for Thinking-OFF Gemma-4 E4B serving."""
+    """Build a ``vllm serve`` command configured for Thinking-OFF Gemma-4 serving."""
     validate_model_source(model, label="model")
     validate_safe_name(served_model_name, label="served_model_name")
+    validate_container_path(chat_template, label="chat_template")
     if port < 1 or port > 65535:
         raise ValueError(f"port must be in 1..65535, got {port}")
     if max_model_len < 1024:
@@ -794,6 +889,13 @@ def build_vllm_serve_command(
         raise ValueError(f"Unsupported dtype {dtype!r}; expected one of {VALID_MERGE_DTYPES}")
     if tensor_parallel_size < 1:
         raise ValueError(f"tensor_parallel_size must be >= 1, got {tensor_parallel_size}")
+    if enable_lora:
+        if max_lora_rank is None or max_lora_rank < 1:
+            raise ValueError(f"max_lora_rank must be >= 1 when enable_lora=True, got {max_lora_rank}")
+        if max_loras is not None and max_loras < 1:
+            raise ValueError(f"max_loras must be >= 1, got {max_loras}")
+        if max_cpu_loras is not None and max_cpu_loras < 1:
+            raise ValueError(f"max_cpu_loras must be >= 1, got {max_cpu_loras}")
 
     cmd = [
         "vllm",
@@ -817,7 +919,168 @@ def build_vllm_serve_command(
     ]
     if tensor_parallel_size > 1:
         cmd.extend(["--tensor-parallel-size", str(tensor_parallel_size)])
+    if enable_lora:
+        assert max_lora_rank is not None
+        cmd.extend(["--enable-lora", "--max-lora-rank", str(max_lora_rank)])
+        if max_loras is not None:
+            cmd.extend(["--max-loras", str(max_loras)])
+        if max_cpu_loras is not None:
+            cmd.extend(["--max-cpu-loras", str(max_cpu_loras)])
+        if lora_modules:
+            cmd.append("--lora-modules")
+            for mod_name, mod_path in lora_modules:
+                validate_safe_name(mod_name, label="lora module name")
+                validate_container_path(mod_path, label="lora module path")
+                cmd.append(f"{mod_name}={mod_path}")
     return cmd
+
+
+def build_vllm_lora_probe_and_wait_lines(
+    *,
+    serve_cmd: Sequence[str],
+    log_path: str,
+    candidate_tags: Sequence[str],
+    port: int = DEFAULT_VLLM_PORT,
+    timeout_s: int = 600,
+    poll_interval_s: int = 3,
+    python_bin: str = "python3",
+) -> list[str]:
+    """Launch multi-LoRA ``vllm serve``, wait for readiness, and smoke-check each LoRA adapter.
+
+    Sets ``LORA_SERVE_OK=1`` only if vLLM starts cleanly AND every LoRA adapter answers a
+    1-request ``/v1/chat/completions`` probe (``max_tokens=8``) with HTTP 200 and non-empty text.
+    Otherwise stops vLLM, prints the diagnostic log tail, and leaves ``LORA_SERVE_OK=0`` so the
+    caller can fall back cleanly to local BF16 folding without triggering ``set -e`` exit.
+    """
+    if timeout_s < 1:
+        raise ValueError(f"timeout_s must be >= 1, got {timeout_s}")
+    if poll_interval_s < 1:
+        raise ValueError(f"poll_interval_s must be >= 1, got {poll_interval_s}")
+    max_iters = max(1, (timeout_s + poll_interval_s - 1) // poll_interval_s)
+    models_url = f"http://127.0.0.1:{port}/v1/models"
+    chat_url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    ready_code = (
+        f"import urllib.request; "
+        f"r = urllib.request.urlopen({json.dumps(models_url)}, timeout=3); "
+        f"assert r.status == 200"
+    )
+    smoke_code = "\n".join(
+        [
+            "import json, sys, urllib.error, urllib.request",
+            f"url = {json.dumps(chat_url)}",
+            f"tags = {json.dumps(list(candidate_tags))}",
+            "for tag in tags:",
+            '    body = json.dumps({"model": tag, "messages": [{"role": "user", "content": "Say OK"}], "max_tokens": 8, "temperature": 0.0}).encode("utf-8")',
+            '    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "Authorization": "Bearer EMPTY"})',
+            "    try:",
+            "        with urllib.request.urlopen(req, timeout=120) as resp:",
+            "            payload = json.loads(resp.read().decode('utf-8'))",
+            "            text = payload['choices'][0]['message'].get('content') or ''",
+            "            assert resp.status == 200 and len(text.strip()) > 0, f'Empty LoRA reply for {tag}: {payload}'",
+            "            print(f'LoRA smoke OK for {tag}: {text.strip()[:40]!r}', flush=True)",
+            "    except urllib.error.HTTPError as exc:",
+            "        detail = exc.read().decode('utf-8', errors='replace')[:500]",
+            "        print(f'LoRA smoke HTTP {exc.code} for {tag}: {detail}', file=sys.stderr, flush=True)",
+            "        sys.exit(1)",
+            "    except Exception as exc:",
+            "        print(f'LoRA smoke failed for {tag}: {exc}', file=sys.stderr, flush=True)",
+            "        sys.exit(1)",
+        ]
+    )
+    ready_cmd = shlex.join([python_bin, "-c", ready_code])
+    smoke_cmd = shlex.join([python_bin, "-c", smoke_code])
+    quoted_log = shlex.quote(log_path)
+    return [
+        f"{shlex.join(serve_cmd)} > {quoted_log} 2>&1 &",
+        "VLLM_PID=$!",
+        "VLLM_READY=0",
+        "LORA_SERVE_OK=0",
+        f"for _ in $(seq 1 {max_iters}); do",
+        '  if ! kill -0 "${VLLM_PID}" 2>/dev/null; then',
+        f'    echo "vLLM --enable-lora exited prematurely (log: {log_path}); will fall back to local fold" >&2',
+        f"    tail -n 120 {quoted_log} >&2 || true",
+        '    VLLM_PID=""',
+        "    break",
+        "  fi",
+        f"  if {ready_cmd} 2>/dev/null; then",
+        "    VLLM_READY=1",
+        "    break",
+        "  fi",
+        f"  sleep {poll_interval_s}",
+        "done",
+        'if [ "${VLLM_READY}" = "1" ]; then',
+        f"  if {smoke_cmd}; then",
+        "    LORA_SERVE_OK=1",
+        "  else",
+        f'    echo "vLLM --enable-lora smoke probe failed (log: {log_path}); will fall back to local fold" >&2',
+        f"    tail -n 120 {quoted_log} >&2 || true",
+        "    stop_vllm",
+        "  fi",
+        "else",
+        '  if [ -n "${VLLM_PID}" ]; then',
+        f'    echo "vLLM --enable-lora timed out after {timeout_s}s (log: {log_path}); will fall back to local fold" >&2',
+        f"    tail -n 120 {quoted_log} >&2 || true",
+        "    stop_vllm",
+        "  fi",
+        "fi",
+    ]
+
+
+def build_lora_sweep_summary_command(
+    *,
+    run_dir: str,
+    candidates: Sequence[tuple[str, str, float]],
+    mode_file: str = "/tmp/lora_sweep_mode.txt",
+    staged_root: str = "/tmp/lora_sweep",
+    suites: Sequence[str] = ("standard", "hard"),
+    python_bin: str = "python3",
+) -> list[str]:
+    """Build an in-container command printing a delimited JSON summary for ``eval_lora_sweep``."""
+    run_dir_json = json.dumps(run_dir)
+    cands_json = json.dumps(
+        [{"tag": tag, "adapter_dir": adir, "alpha_scale": scale} for tag, adir, scale in candidates]
+    )
+    mode_file_json = json.dumps(mode_file)
+    staged_root_json = json.dumps(staged_root)
+    suites_json = json.dumps(list(suites))
+    code = "\n".join(
+        [
+            "import json",
+            "from pathlib import Path",
+            f"run_dir = Path({run_dir_json})",
+            f"candidates = {cands_json}",
+            f"mode_path = Path({mode_file_json})",
+            f"staged_root = Path({staged_root_json})",
+            f"suites = {suites_json}",
+            'serving_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.is_file() else "unknown"',
+            'summary = {"run_dir": str(run_dir), "serving_mode": serving_mode, "candidates": {}}',
+            "for cand in candidates:",
+            '    tag = cand["tag"]',
+            '    meta_path = staged_root / tag / "lora_scale_meta.json"',
+            '    scale_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}',
+            '    entry = {"adapter_dir": cand["adapter_dir"], "alpha_scale": cand["alpha_scale"], "scale_meta": scale_meta, "suites": {}}',
+            "    for suite in suites:",
+            '        p = run_dir / tag / f"{suite}_report.json"',
+            "        if not p.is_file():",
+            "            continue",
+            '        rep = json.loads(p.read_text(encoding="utf-8"))',
+            '        entry["suites"][suite] = {',
+            '            "overall": rep.get("overall", {}),',
+            '            "by_opt_level": rep.get("by_opt_level", {}),',
+            '            "by_category": rep.get("by_category", {}),',
+            '            "status_counts": rep.get("status_counts", {}),',
+            '            "finish_reason_counts": rep.get("finish_reason_counts", {}),',
+            '            "api_errors": rep.get("api_errors", 0),',
+            "        }",
+            '    summary["candidates"][tag] = entry',
+            "rendered = json.dumps(summary, indent=2, sort_keys=True)",
+            '(run_dir / "summary.json").write_text(rendered + "\\n", encoding="utf-8")',
+            'print("=== LORA_SWEEP_SUMMARY_START ===", flush=True)',
+            "print(rendered, flush=True)",
+            'print("=== LORA_SWEEP_SUMMARY_END ===", flush=True)',
+        ]
+    )
+    return [python_bin, "-c", code]
 
 
 def build_vllm_start_and_wait_lines(
@@ -1253,11 +1516,14 @@ def _build_vllm_container_script(
     repo_url: str,
     branch: str,
     sft_model: str,
+    served_sft_name: str,
     base_model: str,
     include_base: bool,
     eval_dataset: str,
     model: str,
     served_model_name: str,
+    chat_template: str,
+    hf_home: str,
     run_id: str | None,
     hub_dataset: str,
     hub_dataset_config: str | None,
@@ -1271,16 +1537,21 @@ def _build_vllm_container_script(
     concurrency: int,
     gpu_memory_utilization: float,
     limit: int | None,
+    lora_candidates: Sequence[tuple[str, str, float]] | None = None,
+    max_lora_rank: int = DEFAULT_LORA_SWEEP_MAX_RANK,
 ) -> str:
-    """Build the POSIX bash script for vLLM-backed ``eval_holdout`` and ``collect_student_rollouts`` jobs."""
+    """Build the POSIX bash script for vLLM-backed eval and rollout jobs."""
     if max_tokens >= max_model_len:
         raise ValueError(
             f"max_tokens ({max_tokens}) must be smaller than max_model_len ({max_model_len})"
         )
+    resolved_chat_template = validate_container_path(chat_template, label="chat_template")
+    resolved_hf_home = validate_container_path(hf_home, label="hf_home")
 
     if mode == "eval_holdout":
         resolved_run_id = validate_safe_name(run_id or DEFAULT_EVAL_RUN_ID, label="run_id")
         validate_model_source(sft_model, label="sft_model")
+        validate_safe_name(served_sft_name, label="served_sft_name")
         if include_base:
             validate_model_source(base_model, label="base_model")
         validate_hub_repo_id(eval_dataset, label="eval_dataset")
@@ -1288,13 +1559,13 @@ def _build_vllm_container_script(
 
         run_dir = f"{BUCKET_MOUNT}/eval_holdout/{resolved_run_id}"
         models: list[tuple[str, str, str]] = [
-            ("sft", sft_model, DEFAULT_VLLM_SERVED_SFT_NAME),
+            ("sft", sft_model, served_sft_name),
         ]
         if include_base:
             models.append(("base", base_model, DEFAULT_VLLM_SERVED_BASE_NAME))
 
         lines: list[str] = [
-            f"mkdir -p {BUCKET_MOUNT}/hf {shlex.quote(run_dir)} /tmp/hf_datasets",
+            f"mkdir -p {shlex.quote(resolved_hf_home)} {shlex.quote(run_dir)} /tmp/hf_datasets",
             *build_vllm_bootstrap_commands(),
             *build_git_sync_commands(repo_url=repo_url, branch=branch, python_bin="python3"),
             f"cd {shlex.quote(REMOTE_PROJECT_DIR)}",
@@ -1309,6 +1580,7 @@ def _build_vllm_container_script(
                 port=DEFAULT_VLLM_PORT,
                 max_model_len=max_model_len,
                 gpu_memory_utilization=gpu_memory_utilization,
+                chat_template=resolved_chat_template,
                 tensor_parallel_size=nproc,
             )
             lines.extend(
@@ -1343,6 +1615,159 @@ def _build_vllm_container_script(
         lines.append(shlex.join(summary_cmd))
         return "\n".join(lines)
 
+    if mode == "eval_lora_sweep":
+        resolved_run_id = validate_safe_name(run_id or DEFAULT_LORA_SWEEP_RUN_ID, label="run_id")
+        validate_model_source(base_model, label="base_model")
+        validate_hub_repo_id(eval_dataset, label="eval_dataset")
+        resolved_candidates = validate_lora_sweep_candidates(
+            lora_candidates if lora_candidates is not None else DEFAULT_LORA_SWEEP_CANDIDATES
+        )
+        if max_lora_rank < 1:
+            raise ValueError(f"max_lora_rank must be >= 1, got {max_lora_rank}")
+        resolved_temp = 0.0 if temperature is None else temperature
+
+        run_dir = f"{BUCKET_MOUNT}/eval_holdout/{resolved_run_id}"
+        staged_root = "/tmp/lora_sweep"
+        mode_file = "/tmp/lora_sweep_mode.txt"
+        fold_helper = f"{REMOTE_PROJECT_DIR}/scripts/train/fold_lora_local.py"
+
+        lines = [
+            f"mkdir -p {shlex.quote(resolved_hf_home)} {shlex.quote(run_dir)} {shlex.quote(staged_root)} /tmp/hf_datasets",
+            *build_vllm_bootstrap_commands(),
+            *build_git_sync_commands(repo_url=repo_url, branch=branch, python_bin="python3"),
+            f"cd {shlex.quote(REMOTE_PROJECT_DIR)}",
+            *build_vllm_trap_lines(),
+        ]
+
+        lora_modules: list[tuple[str, str]] = []
+        for tag, cand_adapter_dir, alpha_scale in resolved_candidates:
+            staged_dir = f"{staged_root}/{tag}"
+            lora_modules.append((tag, staged_dir))
+            lines.append(f"mkdir -p {shlex.quote(f'{run_dir}/{tag}')}")
+            prep_cmd = [
+                "python3",
+                fold_helper,
+                "--prepare-scaled-adapter",
+                "--adapter-dir",
+                cand_adapter_dir,
+                "--output-dir",
+                staged_dir,
+                "--alpha-scale",
+                f"{alpha_scale:g}",
+            ]
+            lines.append(shlex.join(prep_cmd))
+
+        lora_serve_cmd = build_vllm_serve_command(
+            model=base_model,
+            served_model_name=DEFAULT_VLLM_SERVED_BASE_NAME,
+            port=DEFAULT_VLLM_PORT,
+            max_model_len=max_model_len,
+            gpu_memory_utilization=gpu_memory_utilization,
+            chat_template=resolved_chat_template,
+            tensor_parallel_size=nproc,
+            enable_lora=True,
+            max_lora_rank=max_lora_rank,
+            max_loras=len(resolved_candidates),
+            max_cpu_loras=len(resolved_candidates),
+            lora_modules=lora_modules,
+        )
+        lines.extend(
+            build_vllm_lora_probe_and_wait_lines(
+                serve_cmd=lora_serve_cmd,
+                log_path="/tmp/vllm_lora_sweep.log",
+                candidate_tags=[tag for tag, _, _ in resolved_candidates],
+                port=DEFAULT_VLLM_PORT,
+                timeout_s=600,
+            )
+        )
+
+        lines.append('if [ "${LORA_SERVE_OK}" = "1" ]; then')
+        lines.append(f'  echo "lora_multi_adapter" > {shlex.quote(mode_file)}')
+        lines.append('  echo "=== PRIMARY: Serving all LoRA sweep candidates via vLLM --enable-lora ==="')
+        for tag, _, _ in resolved_candidates:
+            cand_out_dir = f"{run_dir}/{tag}"
+            for suite in ("standard", "hard"):
+                eval_cmd = build_eval_baseline_command(
+                    dataset=f"{eval_dataset}:{suite}",
+                    model_name=tag,
+                    output_json=f"{cand_out_dir}/{suite}_report.json",
+                    output_md=f"{cand_out_dir}/{suite}_report.md",
+                    output_predictions=f"{cand_out_dir}/{suite}_predictions.jsonl",
+                    temperature=resolved_temp,
+                    max_tokens=max_tokens,
+                    concurrency=concurrency,
+                    limit=limit,
+                    resume=True,
+                )
+                lines.append(f"  {shlex.join(eval_cmd)}")
+        lines.append("  stop_vllm")
+        lines.append("else")
+        lines.append(f'  echo "local_fold_fallback" > {shlex.quote(mode_file)}')
+        lines.append(
+            '  echo "=== FALLBACK: vLLM --enable-lora unavailable; folding each candidate in /tmp ==="'
+        )
+        for tag, _, _ in resolved_candidates:
+            staged_dir = f"{staged_root}/{tag}"
+            merged_dir = f"/tmp/merged_{tag}"
+            cand_out_dir = f"{run_dir}/{tag}"
+            fold_cmd = [
+                "python3",
+                fold_helper,
+                "--fold-to-merged",
+                "--base-model-dir",
+                base_model,
+                "--adapter-dir",
+                staged_dir,
+                "--output-dir",
+                merged_dir,
+            ]
+            fallback_serve_cmd = build_vllm_serve_command(
+                model=merged_dir,
+                served_model_name=tag,
+                port=DEFAULT_VLLM_PORT,
+                max_model_len=max_model_len,
+                gpu_memory_utilization=gpu_memory_utilization,
+                chat_template=resolved_chat_template,
+                tensor_parallel_size=nproc,
+            )
+            lines.append(f"  rm -rf {shlex.quote(merged_dir)}")
+            lines.append(f"  {shlex.join(fold_cmd)}")
+            for wait_line in build_vllm_start_and_wait_lines(
+                serve_cmd=fallback_serve_cmd,
+                log_path=f"/tmp/vllm_{tag}.log",
+                port=DEFAULT_VLLM_PORT,
+                timeout_s=600,
+            ):
+                lines.append(f"  {wait_line}")
+            for suite in ("standard", "hard"):
+                eval_cmd = build_eval_baseline_command(
+                    dataset=f"{eval_dataset}:{suite}",
+                    model_name=tag,
+                    output_json=f"{cand_out_dir}/{suite}_report.json",
+                    output_md=f"{cand_out_dir}/{suite}_report.md",
+                    output_predictions=f"{cand_out_dir}/{suite}_predictions.jsonl",
+                    temperature=resolved_temp,
+                    max_tokens=max_tokens,
+                    concurrency=concurrency,
+                    limit=limit,
+                    resume=True,
+                )
+                lines.append(f"  {shlex.join(eval_cmd)}")
+            lines.append("  stop_vllm")
+            lines.append(f"  rm -rf {shlex.quote(merged_dir)}")
+        lines.append("fi")
+
+        summary_cmd = build_lora_sweep_summary_command(
+            run_dir=run_dir,
+            candidates=resolved_candidates,
+            mode_file=mode_file,
+            staged_root=staged_root,
+            suites=("standard", "hard"),
+        )
+        lines.append(shlex.join(summary_cmd))
+        lines.append(f"rm -rf {shlex.quote(staged_root)} {shlex.quote(mode_file)}")
+        return "\n".join(lines)
+
     resolved_run_id = validate_safe_name(run_id or DEFAULT_ROLLOUT_RUN_ID, label="run_id")
     validate_model_source(model, label="model")
     validate_safe_name(served_model_name, label="served_model_name")
@@ -1359,6 +1784,7 @@ def _build_vllm_container_script(
         port=DEFAULT_VLLM_PORT,
         max_model_len=max_model_len,
         gpu_memory_utilization=gpu_memory_utilization,
+        chat_template=resolved_chat_template,
         tensor_parallel_size=nproc,
     )
     materialize_cmd = build_materialize_tasks_command(
@@ -1385,7 +1811,7 @@ def _build_vllm_container_script(
         rollouts_path=output_path,
     )
     lines = [
-        f"mkdir -p {BUCKET_MOUNT}/hf {shlex.quote(rollout_dir)} /tmp/hf_datasets",
+        f"mkdir -p {shlex.quote(resolved_hf_home)} {shlex.quote(rollout_dir)} /tmp/hf_datasets",
         *build_vllm_bootstrap_commands(),
         *build_git_sync_commands(repo_url=repo_url, branch=branch, python_bin="python3"),
         f"cd {shlex.quote(REMOTE_PROJECT_DIR)}",
@@ -1417,6 +1843,7 @@ def build_container_script(
     merged_name: str | None = None,
     merge_dtype: str = "bfloat16",
     merge_streaming: bool = True,
+    lora_alpha_scale: float = 1.0,
     adapter_dir: str = DEFAULT_MERGE_ADAPTER_DIR,
     save_to_bucket: bool = False,
     report_to: str = "none",
@@ -1429,11 +1856,14 @@ def build_container_script(
     model_name_or_path: str = DEFAULT_BASE_MODEL,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
+    served_sft_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
     base_model: str = DEFAULT_BASE_MODEL,
     include_base: bool = True,
     eval_dataset: str = DEFAULT_EVAL_DATASET_REPO,
     model: str = DEFAULT_SFT_MODEL,
     served_model_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
+    chat_template: str = THINKING_TOGGLE_TEMPLATE,
+    hf_home: str = DEFAULT_HF_HOME,
     run_id: str | None = None,
     n_samples: int = 6,
     max_model_len: int | None = None,
@@ -1445,12 +1875,15 @@ def build_container_script(
     concurrency: int | None = None,
     gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEM_UTIL,
     limit: int | None = None,
+    lora_candidates: Sequence[tuple[str, str, float]] | None = None,
+    max_lora_rank: int = DEFAULT_LORA_SWEEP_MAX_RANK,
 ) -> str:
     """Build the POSIX bash script executed inside the HF Jobs Halo container."""
     validate_mode(mode)
     _, nproc = resolve_flavor_spec(flavor, mode=mode)
     if mode == "merge_and_push":
         validate_container_path(adapter_dir, label="adapter_dir")
+        validate_lora_alpha_scale(lora_alpha_scale)
         if push_to_hub and not hub_model_id:
             raise ValueError("--push-to-hub requires --hub-model-id '<owner>/<name>'")
         if hub_model_id and not push_to_hub:
@@ -1468,6 +1901,7 @@ def build_container_script(
                 merged_name=resolved_merged_name,
                 dtype=merge_dtype,
                 streaming=merge_streaming,
+                lora_alpha_scale=lora_alpha_scale,
                 push_to_hub=push_to_hub,
                 hub_model_id=hub_model_id,
                 commit_message="Upload merged Gemma-4 E4B LoRA checkpoint from HF Jobs",
@@ -1484,7 +1918,7 @@ def build_container_script(
             if max_model_len is not None
             else (
                 DEFAULT_VLLM_MAX_MODEL_LEN
-                if mode == "eval_holdout"
+                if mode in {"eval_holdout", "eval_lora_sweep"}
                 else DEFAULT_ROLLOUT_MAX_MODEL_LEN
             )
         )
@@ -1493,7 +1927,7 @@ def build_container_script(
             if concurrency is not None
             else (
                 DEFAULT_VLLM_CONCURRENCY
-                if mode == "eval_holdout"
+                if mode in {"eval_holdout", "eval_lora_sweep"}
                 else DEFAULT_ROLLOUT_CONCURRENCY
             )
         )
@@ -1503,11 +1937,14 @@ def build_container_script(
             repo_url=repo_url,
             branch=branch,
             sft_model=sft_model,
+            served_sft_name=served_sft_name,
             base_model=base_model,
             include_base=include_base,
             eval_dataset=eval_dataset,
             model=model,
             served_model_name=served_model_name,
+            chat_template=chat_template,
+            hf_home=hf_home,
             run_id=run_id,
             hub_dataset=hub_dataset,
             hub_dataset_config=hub_dataset_config,
@@ -1521,6 +1958,8 @@ def build_container_script(
             concurrency=resolved_concurrency,
             gpu_memory_utilization=gpu_memory_utilization,
             limit=limit,
+            lora_candidates=lora_candidates,
+            max_lora_rank=max_lora_rank,
         )
 
     clean_report_to = validate_report_to(report_to)
@@ -1766,6 +2205,7 @@ def build_hf_job_command(
     merged_name: str | None = None,
     merge_dtype: str = "bfloat16",
     merge_streaming: bool = True,
+    lora_alpha_scale: float = 1.0,
     adapter_dir: str = DEFAULT_MERGE_ADAPTER_DIR,
     save_to_bucket: bool = False,
     report_to: str = "none",
@@ -1778,11 +2218,14 @@ def build_hf_job_command(
     model_name_or_path: str = DEFAULT_BASE_MODEL,
     extra_overrides: Sequence[str] = (),
     sft_model: str = DEFAULT_SFT_MODEL,
+    served_sft_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
     base_model: str = DEFAULT_BASE_MODEL,
     include_base: bool = True,
     eval_dataset: str = DEFAULT_EVAL_DATASET_REPO,
     model: str = DEFAULT_SFT_MODEL,
     served_model_name: str = DEFAULT_VLLM_SERVED_SFT_NAME,
+    chat_template: str = THINKING_TOGGLE_TEMPLATE,
+    hf_home: str = DEFAULT_HF_HOME,
     run_id: str | None = None,
     n_samples: int = 6,
     max_model_len: int | None = None,
@@ -1794,33 +2237,38 @@ def build_hf_job_command(
     concurrency: int | None = None,
     gpu_memory_utilization: float = DEFAULT_VLLM_GPU_MEM_UTIL,
     limit: int | None = None,
+    lora_candidates: Sequence[tuple[str, str, float]] | None = None,
+    max_lora_rank: int = DEFAULT_LORA_SWEEP_MAX_RANK,
     detach: bool = True,
     ssh: bool = False,
     hf_cli: str = "hf",
 ) -> list[str]:
-    """Build the full ``hf jobs run`` argv list for launching an E4B job on Hugging Face Jobs."""
+    """Build the full ``hf jobs run`` argv list for launching an E4B/26B job on Hugging Face Jobs."""
     validate_mode(mode)
     train_image, _ = resolve_flavor_spec(flavor, mode=mode)
     validate_hub_repo_id(bucket, label="bucket")
     resolved_timeout = validate_timeout(timeout or DEFAULT_TIMEOUTS[mode])
+    resolved_hf_home = validate_container_path(hf_home, label="hf_home")
 
     if mode == "merge_and_push":
         image = train_image
-        container_env = DEFAULT_CONTAINER_ENV
+        container_env = dict(DEFAULT_CONTAINER_ENV)
         clean_report_to = "none"
         default_name = f"halo-e4b-merge-{flavor}"
     elif mode in VLLM_MODES:
         image = HALO_VLLM_IMAGE
-        container_env = VLLM_CONTAINER_ENV
+        container_env = dict(VLLM_CONTAINER_ENV)
+        container_env["HF_HOME"] = resolved_hf_home
         clean_report_to = "none"
-        default_name = (
-            f"halo-e4b-eval-{flavor}"
-            if mode == "eval_holdout"
-            else f"halo-e4b-rollouts-{flavor}"
-        )
+        if mode == "eval_holdout":
+            default_name = f"halo-e4b-eval-{flavor}"
+        elif mode == "eval_lora_sweep":
+            default_name = f"halo-e4b-lora-sweep-{flavor}"
+        else:
+            default_name = f"halo-e4b-rollouts-{flavor}"
     elif mode in OFFLINE_GRPO_MODES:
         image = train_image
-        container_env = DEFAULT_CONTAINER_ENV
+        container_env = dict(DEFAULT_CONTAINER_ENV)
         clean_report_to = validate_report_to(report_to)
         default_name = (
             f"halo-e4b-smoke-offline-grpo-{flavor}"
@@ -1830,7 +2278,7 @@ def build_hf_job_command(
     else:
         validate_variant(variant)
         image = train_image
-        container_env = DEFAULT_CONTAINER_ENV
+        container_env = dict(DEFAULT_CONTAINER_ENV)
         clean_report_to = validate_report_to(report_to)
         default_name = (
             f"halo-e4b-smoke-{variant}-{flavor}"
@@ -1853,6 +2301,7 @@ def build_hf_job_command(
         merged_name=merged_name,
         merge_dtype=merge_dtype,
         merge_streaming=merge_streaming,
+        lora_alpha_scale=lora_alpha_scale,
         adapter_dir=adapter_dir,
         save_to_bucket=save_to_bucket,
         report_to=clean_report_to,
@@ -1865,11 +2314,14 @@ def build_hf_job_command(
         model_name_or_path=model_name_or_path,
         extra_overrides=extra_overrides,
         sft_model=sft_model,
+        served_sft_name=served_sft_name,
         base_model=base_model,
         include_base=include_base,
         eval_dataset=eval_dataset,
         model=model,
         served_model_name=served_model_name,
+        chat_template=chat_template,
+        hf_home=resolved_hf_home,
         run_id=run_id,
         n_samples=n_samples,
         max_model_len=max_model_len,
@@ -1881,6 +2333,8 @@ def build_hf_job_command(
         concurrency=concurrency,
         gpu_memory_utilization=gpu_memory_utilization,
         limit=limit,
+        lora_candidates=lora_candidates,
+        max_lora_rank=max_lora_rank,
     )
 
     cmd: list[str] = [hf_cli, "jobs", "run"]
@@ -2220,6 +2674,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Fine-tuned model Hub ID or container path (default: {DEFAULT_SFT_MODEL}).",
     )
     eval_parser.add_argument(
+        "--served-sft-name",
+        default=DEFAULT_VLLM_SERVED_SFT_NAME,
+        help=f"OpenAI served model identifier for --sft-model (default: {DEFAULT_VLLM_SERVED_SFT_NAME}).",
+    )
+    eval_parser.add_argument(
         "--base-model",
         default=DEFAULT_BASE_MODEL,
         help=f"Base reference model Hub ID or container path (default: {DEFAULT_BASE_MODEL}).",
@@ -2236,9 +2695,68 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"HF Hub holdout evaluation dataset repo (default: {DEFAULT_EVAL_DATASET_REPO}).",
     )
     eval_parser.add_argument(
+        "--chat-template",
+        default=THINKING_TOGGLE_TEMPLATE,
+        help=f"Container path to vLLM Jinja chat template (default: {THINKING_TOGGLE_TEMPLATE}).",
+    )
+    eval_parser.add_argument(
+        "--hf-home",
+        default=DEFAULT_HF_HOME,
+        help=f"Container HF_HOME cache directory (default: {DEFAULT_HF_HOME}; pass /tmp/hf for 0 GB bucket cache).",
+    )
+    eval_parser.add_argument(
         "--run-id",
         default=DEFAULT_EVAL_RUN_ID,
         help=f"Output subdirectory under {BUCKET_MOUNT}/eval_holdout/ (default: {DEFAULT_EVAL_RUN_ID}).",
+    )
+
+    sweep_parser = subparsers.add_parser(
+        "eval_lora_sweep",
+        help=(
+            "Evaluate multiple scaled E4B LoRA adapter candidates on holdout suites via vLLM "
+            "--enable-lora with automatic /tmp local BF16 fold fallback."
+        ),
+    )
+    _add_vllm_arguments(sweep_parser, default_temperature=0.0)
+    sweep_parser.add_argument(
+        "--base-model",
+        default=DEFAULT_BASE_MODEL,
+        help=f"Base model Hub ID or container path (default: {DEFAULT_BASE_MODEL}).",
+    )
+    sweep_parser.add_argument(
+        "--eval-dataset",
+        default=DEFAULT_EVAL_DATASET_REPO,
+        help=f"HF Hub holdout evaluation dataset repo (default: {DEFAULT_EVAL_DATASET_REPO}).",
+    )
+    sweep_parser.add_argument(
+        "--chat-template",
+        default=THINKING_TOGGLE_TEMPLATE,
+        help=f"Container path to vLLM Jinja chat template (default: {THINKING_TOGGLE_TEMPLATE}).",
+    )
+    sweep_parser.add_argument(
+        "--hf-home",
+        default=DEFAULT_HF_HOME,
+        help=f"Container HF_HOME cache directory (default: {DEFAULT_HF_HOME}).",
+    )
+    sweep_parser.add_argument(
+        "--max-lora-rank",
+        type=int,
+        default=DEFAULT_LORA_SWEEP_MAX_RANK,
+        help=f"vLLM --max-lora-rank for primary LoRA serving (default: {DEFAULT_LORA_SWEEP_MAX_RANK}).",
+    )
+    sweep_parser.add_argument(
+        "--candidate",
+        action="append",
+        default=None,
+        help=(
+            "Repeatable candidate spec 'tag=/container/adapter/path[@alpha_scale]' "
+            "(default: 4 GRPO v2 E4B candidates: ckpt200, ckpt200_a05, ckpt277_a05, ckpt277_a035)."
+        ),
+    )
+    sweep_parser.add_argument(
+        "--run-id",
+        default=DEFAULT_LORA_SWEEP_RUN_ID,
+        help=f"Output subdirectory under {BUCKET_MOUNT}/eval_holdout/ (default: {DEFAULT_LORA_SWEEP_RUN_ID}).",
     )
 
     rollout_parser = subparsers.add_parser(
@@ -2405,6 +2923,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use Halo shard-by-shard streaming LoRA merge (default: True).",
     )
     merge_parser.add_argument(
+        "--lora-alpha-scale",
+        type=float,
+        default=1.0,
+        help="Optional multiplicative scale applied to lora_alpha before merging (default: 1.0).",
+    )
+    merge_parser.add_argument(
         "--push-to-hub",
         action="store_true",
         help="Upload the merged checkpoint from /tmp to a PRIVATE Hugging Face Hub model repository.",
@@ -2426,10 +2950,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for launching Gemma-4 E4B jobs on Hugging Face Jobs."""
+    """CLI entrypoint for launching Gemma-4 E4B/26B jobs on Hugging Face Jobs."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        raw_candidates = getattr(args, "candidate", None)
+        parsed_candidates = (
+            [parse_lora_sweep_candidate(spec) for spec in raw_candidates]
+            if raw_candidates
+            else None
+        )
         cmd = build_hf_job_command(
             mode=args.mode,
             variant=getattr(args, "variant", "lora"),
@@ -2446,6 +2976,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             merged_name=getattr(args, "merged_name", None),
             merge_dtype=getattr(args, "merge_dtype", "bfloat16"),
             merge_streaming=getattr(args, "merge_streaming", True),
+            lora_alpha_scale=getattr(args, "lora_alpha_scale", 1.0),
             adapter_dir=getattr(args, "adapter_dir", DEFAULT_MERGE_ADAPTER_DIR),
             save_to_bucket=getattr(args, "save_to_bucket", False),
             report_to=getattr(args, "report_to", "none"),
@@ -2458,11 +2989,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_name_or_path=getattr(args, "model_name_or_path", DEFAULT_BASE_MODEL),
             extra_overrides=getattr(args, "extra_override", ()),
             sft_model=getattr(args, "sft_model", DEFAULT_SFT_MODEL),
+            served_sft_name=getattr(args, "served_sft_name", DEFAULT_VLLM_SERVED_SFT_NAME),
             base_model=getattr(args, "base_model", DEFAULT_BASE_MODEL),
             include_base=getattr(args, "include_base", True),
             eval_dataset=getattr(args, "eval_dataset", DEFAULT_EVAL_DATASET_REPO),
             model=getattr(args, "model", DEFAULT_SFT_MODEL),
             served_model_name=getattr(args, "served_model_name", DEFAULT_VLLM_SERVED_SFT_NAME),
+            chat_template=getattr(args, "chat_template", THINKING_TOGGLE_TEMPLATE),
+            hf_home=getattr(args, "hf_home", DEFAULT_HF_HOME),
             run_id=getattr(args, "run_id", None),
             n_samples=getattr(args, "n_samples", 6),
             max_model_len=getattr(args, "max_model_len", None),
@@ -2474,6 +3008,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             concurrency=getattr(args, "concurrency", None),
             gpu_memory_utilization=getattr(args, "gpu_memory_utilization", DEFAULT_VLLM_GPU_MEM_UTIL),
             limit=getattr(args, "limit", None),
+            lora_candidates=parsed_candidates,
+            max_lora_rank=getattr(args, "max_lora_rank", DEFAULT_LORA_SWEEP_MAX_RANK),
             detach=not args.no_detach,
             ssh=args.ssh,
         )

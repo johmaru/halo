@@ -305,6 +305,7 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
             hub_model_id="johmaru/gemma4-e4b-private",
         ),
         run_hf_job.build_hf_job_command(mode="eval_holdout"),
+        run_hf_job.build_hf_job_command(mode="eval_lora_sweep"),
         run_hf_job.build_hf_job_command(mode="collect_student_rollouts"),
         run_hf_job.build_hf_job_command(mode="smoke_offline_grpo"),
         run_hf_job.build_hf_job_command(
@@ -321,7 +322,7 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
             hub_model_id="johmaru/gemma4-e4b-decompile-grpo-merged",
         ),
     ]
-    assert len(commands) == len(run_hf_job.VALID_MODES) == 7
+    assert len(commands) == len(run_hf_job.VALID_MODES) == 8
     forbidden_substrings = (
         "$GITHUB_TOKEN",
         "${GITHUB_TOKEN}",
@@ -348,7 +349,7 @@ def test_hf_job_command_never_exposes_or_expands_secret_env_vars(
             assert os.path.expandvars(arg) == arg
         script = cmd[-1]
         shell_vars = set(re.findall(r"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", script))
-        assert shell_vars <= {"${LATEST_CKPT}", "${VLLM_PID}", "${VLLM_READY}"}
+        assert shell_vars <= {"${LATEST_CKPT}", "${VLLM_PID}", "${VLLM_READY}", "${LORA_SERVE_OK}"}
 
 
 def test_private_hub_push_command_compiles_and_passes_ignore_patterns(
@@ -1381,3 +1382,194 @@ def test_copy_clean_dir_snippet_skips_temp_files_without_os_replace(
     assert copied_rel == ["config.json", "sub/nested.txt"]
     assert (dst / "config.json").read_text(encoding="utf-8") == '{"ok": true}'
     assert (dst / "sub" / "nested.txt").read_text(encoding="utf-8") == "hello"
+
+
+def test_eval_holdout_26b_chat_template_served_name_and_tmp_hf_home(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel_gh = "gho_26B_SECRET_999"
+    sentinel_hf = "hf_26B_SECRET_888"
+    monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
+    monkeypatch.setenv("HF_TOKEN", sentinel_hf)
+
+    cmd = run_hf_job.build_hf_job_command(
+        mode="eval_holdout",
+        sft_model="google/gemma-4-26B-A4B-it",
+        served_sft_name="gemma-4-26b-a4b-base",
+        include_base=False,
+        chat_template=run_hf_job.GEMMA4_26B_CHAT_TEMPLATE,
+        hf_home="/tmp/hf",
+        run_id="base-26b-a4b-holdout",
+    )
+    env_map = _extract_env_map(cmd)
+    assert env_map["HF_HOME"] == "/tmp/hf"
+    assert run_hf_job.HALO_VLLM_IMAGE in cmd
+
+    script = cmd[-1]
+    assert "mkdir -p /tmp/hf /outputs/eval_holdout/base-26b-a4b-holdout /tmp/hf_datasets" in script
+    assert "/outputs/hf" not in script
+    assert "vllm serve google/gemma-4-26B-A4B-it --served-model-name gemma-4-26b-a4b-base" in script
+    assert (
+        "--chat-template /workspace/projects/gemma_decompile/configs/halo/templates/gemma4-26b-chat.jinja"
+        in script
+    )
+    assert "--model gemma-4-26b-a4b-base" in script
+    assert "google/gemma-4-E4B-it" not in script
+
+    for arg in cmd:
+        assert os.path.expandvars(arg) == arg
+        assert sentinel_gh not in arg and sentinel_hf not in arg
+
+    # Verify CLI dry-run accepts the exact Job B flags cleanly.
+    rc = run_hf_job.main(
+        [
+            "eval_holdout",
+            "--sft-model",
+            "google/gemma-4-26B-A4B-it",
+            "--served-sft-name",
+            "gemma-4-26b-a4b-base",
+            "--no-include-base",
+            "--chat-template",
+            run_hf_job.GEMMA4_26B_CHAT_TEMPLATE,
+            "--hf-home",
+            "/tmp/hf",
+            "--run-id",
+            "base-26b-a4b-holdout",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "HF_HOME=/tmp/hf" in out
+    assert "gemma4-26b-chat.jinja" in out
+    assert sentinel_gh not in out and sentinel_hf not in out
+
+    # Verify local gemma4-26b-chat.jinja exists and renders Thinking-OFF closed thought channel.
+    tmpl_path = PROJECT_ROOT / "configs" / "halo" / "templates" / "gemma4-26b-chat.jinja"
+    assert tmpl_path.is_file()
+    import jinja2  # noqa: PLC0415
+
+    env = jinja2.Environment(autoescape=False, keep_trailing_newline=True)
+    tmpl = env.from_string(tmpl_path.read_text(encoding="utf-8"))
+    rendered = tmpl.render(
+        messages=[
+            {"role": "system", "content": "Follow C11."},
+            {"role": "user", "content": "Decompile foo."},
+        ],
+        bos_token="<bos>",
+        add_generation_prompt=True,
+    )
+    assert "<|think|>" not in rendered
+    assert rendered.endswith("<|turn>model\n<|channel>thought\n<channel|>")
+
+
+def test_eval_lora_sweep_primary_fallback_summary_and_zero_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel_gh = "gho_SWEEP_SECRET_999"
+    sentinel_hf = "hf_SWEEP_SECRET_888"
+    monkeypatch.setenv("GITHUB_TOKEN", sentinel_gh)
+    monkeypatch.setenv("HF_TOKEN", sentinel_hf)
+
+    cmd = run_hf_job.build_hf_job_command(mode="eval_lora_sweep")
+    assert cmd[:4] == ["hf", "jobs", "run", "--detach"]
+    assert cmd[cmd.index("--flavor") + 1] == "h200"
+    assert cmd[cmd.index("--timeout") + 1] == "90m"
+    assert cmd[cmd.index("--name") + 1] == "halo-e4b-lora-sweep-h200"
+    assert run_hf_job.HALO_VLLM_IMAGE in cmd
+
+    env_map = _extract_env_map(cmd)
+    assert env_map["HF_HOME"] == "/outputs/hf"
+    assert env_map["PYTHONPATH"].startswith(run_hf_job.VLLM_IMAGE_BASE_PYTHONPATH)
+
+    script = cmd[-1]
+    assert not re.search(r"(^|[\s;])python\s+-[cm]", script, flags=re.MULTILINE)
+    assert "fold_lora_local.py --prepare-scaled-adapter" in script
+    assert "--alpha-scale 0.5" in script
+    assert "--alpha-scale 0.35" in script
+    assert "--enable-lora --max-lora-rank 64 --max-loras 4 --max-cpu-loras 4 --lora-modules" in script
+    for tag in ("ckpt200", "ckpt200_a05", "ckpt277_a05", "ckpt277_a035"):
+        assert f"{tag}=/tmp/lora_sweep/{tag}" in script
+        assert f"/outputs/eval_holdout/grpo-v2-lora-sweep/{tag}/standard_report.json" in script
+        assert f"/outputs/eval_holdout/grpo-v2-lora-sweep/{tag}/hard_report.json" in script
+        assert f"--fold-to-merged --base-model-dir google/gemma-4-E4B-it --adapter-dir /tmp/lora_sweep/{tag} --output-dir /tmp/merged_{tag}" in script
+        assert f"rm -rf /tmp/merged_{tag}" in script
+    assert 'if [ "${LORA_SERVE_OK}" = "1" ]; then' in script
+    assert "local_fold_fallback" in script
+    assert "=== LORA_SWEEP_SUMMARY_START ===" in script
+    assert "=== LORA_SWEEP_SUMMARY_END ===" in script
+
+    for arg in cmd:
+        assert os.path.expandvars(arg) == arg
+        assert sentinel_gh not in arg and sentinel_hf not in arg
+
+    # Execute the generated sweep summary snippet against fake reports.
+    run_dir = tmp_path / "sweep_out"
+    staged_root = tmp_path / "staged"
+    mode_file = tmp_path / "mode.txt"
+    mode_file.write_text("lora_multi_adapter\n", encoding="utf-8")
+    fake_cands = [
+        ("ckpt200", "/outputs/checkpoints/v2/checkpoint-200", 1.0),
+        ("ckpt277_a05", "/outputs/checkpoints/v2/checkpoint-277", 0.5),
+    ]
+    for tag, _, scale in fake_cands:
+        (run_dir / tag).mkdir(parents=True)
+        (staged_root / tag).mkdir(parents=True)
+        (staged_root / tag / "lora_scale_meta.json").write_text(
+            json.dumps({"alpha_scale": scale, "lora_alpha": int(128 * scale), "r": 64}),
+            encoding="utf-8",
+        )
+        (run_dir / tag / "standard_report.json").write_text(
+            json.dumps({"overall": {"pass_rate": 0.6}, "by_opt_level": {}, "api_errors": 0}),
+            encoding="utf-8",
+        )
+        (run_dir / tag / "hard_report.json").write_text(
+            json.dumps({"overall": {"pass_rate": 0.25}, "by_opt_level": {}, "api_errors": 0}),
+            encoding="utf-8",
+        )
+
+    summary_cmd = run_hf_job.build_lora_sweep_summary_command(
+        run_dir=str(run_dir),
+        candidates=fake_cands,
+        mode_file=str(mode_file),
+        staged_root=str(staged_root),
+    )
+    compile(summary_cmd[2], "<lora-sweep-summary>", "exec")
+    exec(summary_cmd[2], {})
+    out = capsys.readouterr().out
+    payload = out.split("=== LORA_SWEEP_SUMMARY_START ===", 1)[1].split(
+        "=== LORA_SWEEP_SUMMARY_END ===", 1
+    )[0]
+    parsed = json.loads(payload)
+    assert parsed["serving_mode"] == "lora_multi_adapter"
+    assert parsed["candidates"]["ckpt277_a05"]["scale_meta"]["lora_alpha"] == 64
+    assert parsed["candidates"]["ckpt200"]["suites"]["standard"]["overall"]["pass_rate"] == 0.6
+    assert (run_dir / "summary.json").is_file()
+
+
+def test_merge_and_push_forwards_lora_alpha_scale_and_validates() -> None:
+    cmd_scaled = run_hf_job.build_hf_job_command(
+        mode="merge_and_push",
+        adapter_dir="/outputs/checkpoints/offline-grpo-v2-gemma4-e4b-lora/checkpoint-277",
+        merged_name="offline-grpo-v2-gemma4-e4b-a035-merged",
+        lora_alpha_scale=0.35,
+        push_to_hub=True,
+        hub_model_id="johmaru/gemma4-e4b-decompile-grpo-v2-a035",
+    )
+    assert "--lora-alpha-scale 0.35" in cmd_scaled[-1]
+
+    cmd_default = run_hf_job.build_hf_job_command(
+        mode="merge_and_push",
+        adapter_dir="/outputs/checkpoints/offline-grpo-v2-gemma4-e4b-lora/checkpoint-277",
+        merged_name="offline-grpo-v2-gemma4-e4b-merged",
+    )
+    assert "--lora-alpha-scale" not in cmd_default[-1]
+
+    with pytest.raises(ValueError, match="lora_alpha_scale"):
+        run_hf_job.build_hf_job_command(
+            mode="merge_and_push",
+            lora_alpha_scale=0.0,
+        )
