@@ -117,6 +117,9 @@ DEFAULT_VLLM_PORT = 8000
 THINKING_TOGGLE_TEMPLATE = (
     f"{REMOTE_PROJECT_DIR}/configs/halo/templates/gemma4-text-thinking-toggle.jinja"
 )
+THINKING_ON_TEMPLATE = (
+    f"{REMOTE_PROJECT_DIR}/configs/halo/templates/gemma4-text-thinking-on.jinja"
+)
 GEMMA4_26B_CHAT_TEMPLATE = (
     f"{REMOTE_PROJECT_DIR}/configs/halo/templates/gemma4-26b-chat.jinja"
 )
@@ -1321,6 +1324,41 @@ def build_materialize_tasks_command(
     return [python_bin, "-c", code]
 
 
+def build_vllm_thinking_probe_command(
+    *,
+    model_name: str,
+    port: int = DEFAULT_VLLM_PORT,
+    python_bin: str = "python3",
+) -> list[str]:
+    """Fail-fast startup probe asserting Thinking-ON vLLM emits intact thought delimiters."""
+    url_json = json.dumps(f"http://127.0.0.1:{port}/v1/chat/completions")
+    model_json = json.dumps(model_name)
+    code = "\n".join(
+        [
+            "import json, urllib.request",
+            "payload = {",
+            f"    'model': {model_json},",
+            "    'messages': [",
+            "        {'role': 'system', 'content': 'You are a concise C11 assistant.'},",
+            "        {'role': 'user', 'content': 'Return int f(int x) { return x + 1; } inside ```c.'},",
+            "    ],",
+            "    'temperature': 0.0,",
+            "    'max_tokens': 512,",
+            "    'skip_special_tokens': False,",
+            "}",
+            f"req = urllib.request.Request({url_json}, data=json.dumps(payload).encode('utf-8'), headers={{'Content-Type': 'application/json'}}, method='POST')",
+            "with urllib.request.urlopen(req, timeout=120) as resp:",
+            "    data = json.loads(resp.read().decode('utf-8'))",
+            "content = data['choices'][0]['message'].get('content') or ''",
+            "assert '<|channel>thought' in content, f'Missing <|channel>thought in probe: {content[:200]!r}'",
+            "assert '<channel|>' in content, f'Missing <channel|> in probe: {content[:200]!r}'",
+            "assert '<turn|>' not in content, f'Unexpected trailing <turn|> in probe: {content[-120:]!r}'",
+            "print('Thinking-ON vLLM probe PASSED (intact <|channel>thought ... <channel|>, no trailing <turn|>)', flush=True)",
+        ]
+    )
+    return [python_bin, "-c", code]
+
+
 def build_student_rollouts_command(
     *,
     tasks_path: str,
@@ -1336,6 +1374,8 @@ def build_student_rollouts_command(
     run_timeout: float = DEFAULT_ROLLOUT_RUN_TIMEOUT,
     limit: int | None = None,
     resume: bool = True,
+    batch_n: bool = False,
+    skip_special_tokens: bool | None = None,
     python_bin: str = "python3",
 ) -> list[str]:
     """Build the in-container ``scripts.train_prep.generate_rollouts --mode student`` command."""
@@ -1387,6 +1427,12 @@ def build_student_rollouts_command(
     ]
     if resume:
         cmd.append("--resume")
+    if batch_n:
+        cmd.append("--student-batch-n")
+    if skip_special_tokens is True:
+        cmd.append("--student-skip-special-tokens")
+    elif skip_special_tokens is False:
+        cmd.append("--no-student-skip-special-tokens")
     if limit is not None:
         cmd.extend(["--limit", str(limit)])
     return cmd
@@ -1559,6 +1605,9 @@ def _build_vllm_container_script(
     limit: int | None,
     lora_candidates: Sequence[tuple[str, str, float]] | None = None,
     max_lora_rank: int = DEFAULT_LORA_SWEEP_MAX_RANK,
+    batch_n: bool = False,
+    skip_special_tokens: bool | None = None,
+    thinking_on: bool = False,
 ) -> str:
     """Build the POSIX bash script for vLLM-backed eval and rollout jobs."""
     if max_tokens >= max_model_len:
@@ -1793,6 +1842,17 @@ def _build_vllm_container_script(
     validate_safe_name(served_model_name, label="served_model_name")
     resolved_cfg = hub_dataset_config or DEFAULT_ROLLOUT_TASKS_CONFIG
     resolved_temp = 1.0 if temperature is None else temperature
+    effective_chat_template = (
+        THINKING_ON_TEMPLATE
+        if (thinking_on and chat_template == THINKING_TOGGLE_TEMPLATE)
+        else resolved_chat_template
+    )
+    effective_skip_special = (
+        False
+        if (thinking_on and skip_special_tokens is None)
+        else skip_special_tokens
+    )
+    is_thinking_on = thinking_on or effective_chat_template == THINKING_ON_TEMPLATE
 
     rollout_dir = f"{BUCKET_MOUNT}/rollouts/{resolved_run_id}"
     tasks_path = "/tmp/decompile_tasks_env_grpo.jsonl"
@@ -1804,7 +1864,7 @@ def _build_vllm_container_script(
         port=DEFAULT_VLLM_PORT,
         max_model_len=max_model_len,
         gpu_memory_utilization=gpu_memory_utilization,
-        chat_template=resolved_chat_template,
+        chat_template=effective_chat_template,
         tensor_parallel_size=nproc,
     )
     materialize_cmd = build_materialize_tasks_command(
@@ -1825,10 +1885,24 @@ def _build_vllm_container_script(
         run_timeout=run_timeout,
         limit=limit,
         resume=True,
+        batch_n=batch_n,
+        skip_special_tokens=effective_skip_special,
     )
     summary_cmd = build_rollout_summary_command(
         rollout_dir=rollout_dir,
         rollouts_path=output_path,
+    )
+    probe_lines = (
+        [
+            shlex.join(
+                build_vllm_thinking_probe_command(
+                    model_name=served_model_name,
+                    port=DEFAULT_VLLM_PORT,
+                )
+            )
+        ]
+        if is_thinking_on
+        else []
     )
     lines = [
         f"mkdir -p {shlex.quote(resolved_hf_home)} {shlex.quote(rollout_dir)} /tmp/hf_datasets",
@@ -1843,6 +1917,7 @@ def _build_vllm_container_script(
             port=DEFAULT_VLLM_PORT,
             timeout_s=600,
         ),
+        *probe_lines,
         shlex.join(rollout_cmd),
         "stop_vllm",
         shlex.join(summary_cmd),
@@ -1897,6 +1972,9 @@ def build_container_script(
     limit: int | None = None,
     lora_candidates: Sequence[tuple[str, str, float]] | None = None,
     max_lora_rank: int = DEFAULT_LORA_SWEEP_MAX_RANK,
+    batch_n: bool = False,
+    skip_special_tokens: bool | None = None,
+    thinking_on: bool = False,
 ) -> str:
     """Build the POSIX bash script executed inside the HF Jobs Halo container."""
     validate_mode(mode)
@@ -1980,6 +2058,9 @@ def build_container_script(
             limit=limit,
             lora_candidates=lora_candidates,
             max_lora_rank=max_lora_rank,
+            batch_n=batch_n,
+            skip_special_tokens=skip_special_tokens,
+            thinking_on=thinking_on,
         )
 
     clean_report_to = validate_report_to(report_to)
@@ -2291,6 +2372,9 @@ def build_hf_job_command(
     limit: int | None = None,
     lora_candidates: Sequence[tuple[str, str, float]] | None = None,
     max_lora_rank: int = DEFAULT_LORA_SWEEP_MAX_RANK,
+    batch_n: bool = False,
+    skip_special_tokens: bool | None = None,
+    thinking_on: bool = False,
     detach: bool = True,
     ssh: bool = False,
     hf_cli: str = "hf",
@@ -2389,6 +2473,9 @@ def build_hf_job_command(
         limit=limit,
         lora_candidates=lora_candidates,
         max_lora_rank=max_lora_rank,
+        batch_n=batch_n,
+        skip_special_tokens=skip_special_tokens,
+        thinking_on=thinking_on,
     )
 
     cmd: list[str] = [hf_cli, "jobs", "run"]
@@ -2903,6 +2990,25 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_ROLLOUT_RUN_TIMEOUT,
         help=f"CVerifier test binary run timeout seconds (default: {DEFAULT_ROLLOUT_RUN_TIMEOUT}).",
     )
+    rollout_parser.add_argument(
+        "--batch-n",
+        action="store_true",
+        help="Use 1 shared-prefill API call per task with n=K (--student-batch-n).",
+    )
+    rollout_parser.add_argument(
+        "--skip-special-tokens",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override vLLM skip_special_tokens (use --no-skip-special-tokens for Thinking-ON).",
+    )
+    rollout_parser.add_argument(
+        "--thinking-on",
+        action="store_true",
+        help=(
+            "Shortcut enabling gemma4-text-thinking-on.jinja, skip_special_tokens=False, "
+            "and a fail-fast Thinking-ON startup probe."
+        ),
+    )
 
     smoke_grpo_parser = subparsers.add_parser(
         "smoke_offline_grpo",
@@ -3092,6 +3198,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=getattr(args, "limit", None),
             lora_candidates=parsed_candidates,
             max_lora_rank=getattr(args, "max_lora_rank", DEFAULT_LORA_SWEEP_MAX_RANK),
+            batch_n=bool(getattr(args, "batch_n", False)),
+            skip_special_tokens=getattr(args, "skip_special_tokens", None),
+            thinking_on=bool(getattr(args, "thinking_on", False)),
             detach=not args.no_detach,
             ssh=args.ssh,
         )

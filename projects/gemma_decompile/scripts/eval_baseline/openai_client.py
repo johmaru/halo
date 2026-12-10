@@ -158,6 +158,112 @@ def _retry_delay_seconds(attempt: int, retry_after_header: str | None = None) ->
     return min(30.0, 1.0 * (2**attempt))
 
 
+def call_chat_completion_n(
+    messages: list[dict[str, str]],
+    config: OpenAIChatConfig,
+    *,
+    n: int = 1,
+) -> list[ChatCompletionOutput]:
+    """Send a non-streaming chat completion request returning ``n`` parallel choices."""
+    if n < 1:
+        raise ValueError(f"n must be >= 1, got {n}")
+    if n == 1:
+        return [call_chat_completion(messages, config)]
+    if config.stream:
+        raise ValueError("call_chat_completion_n does not support stream=True when n > 1")
+
+    url = resolve_chat_completions_url(config.base_url)
+    payload: dict[str, Any] = {
+        "model": config.model,
+        "messages": messages,
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "n": n,
+    }
+    if config.extra_body:
+        payload.update(config.extra_body)
+        payload["n"] = n
+
+    body = json.dumps(payload).encode("utf-8")
+    last_exc: Exception | None = None
+    refreshed_on_401 = False
+
+    for attempt in range(config.max_retries + 1):
+        token = config.api_key_provider() if config.api_key_provider is not None else config.api_key
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        }
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        retry_after: str | None = None
+        try:
+            with urllib.request.urlopen(req, timeout=config.timeout_s) as resp:
+                raw_json = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw_json)
+            raw_choices = data.get("choices") or []
+            if len(raw_choices) != n:
+                raise RuntimeError(
+                    f"OpenAI response returned {len(raw_choices)} choices for n={n}: "
+                    f"{raw_json[:300]}"
+                )
+            ordered_choices = sorted(
+                enumerate(raw_choices),
+                key=lambda item: (
+                    int(item[1].get("index", item[0]))
+                    if isinstance(item[1], dict) and isinstance(item[1].get("index"), int)
+                    else item[0]
+                ),
+            )
+            usage = data.get("usage") or {}
+            p_tok = usage.get("prompt_tokens")
+            prompt_tokens = int(p_tok) if isinstance(p_tok, int) else None
+            outputs: list[ChatCompletionOutput] = []
+            for _, choice in ordered_choices:
+                msg = choice.get("message") if isinstance(choice, dict) else {}
+                text = normalize_message_response(msg or {})
+                finish_reason = (
+                    _normalize_finish_reason(choice.get("finish_reason"))
+                    if isinstance(choice, dict)
+                    else None
+                )
+                tok_ids = choice.get("token_ids") if isinstance(choice, dict) else None
+                comp_tokens = len(tok_ids) if isinstance(tok_ids, list) else None
+                outputs.append(
+                    ChatCompletionOutput(
+                        raw_response_text=text,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=comp_tokens,
+                        finish_reason=finish_reason,
+                    )
+                )
+            return outputs
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if (
+                exc.code == 401
+                and config.api_key_provider is not None
+                and not refreshed_on_401
+                and attempt < config.max_retries
+            ):
+                refreshed_on_401 = True
+                invalidate = getattr(config.api_key_provider, "invalidate", None)
+                if callable(invalidate):
+                    invalidate()
+                continue
+            if exc.code not in _RETRYABLE_STATUS_CODES or attempt >= config.max_retries:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                raise RuntimeError(f"HTTP {exc.code} from {url}: {err_body}") from exc
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            last_exc = exc
+            if attempt >= config.max_retries:
+                raise RuntimeError(f"Request failed for {url}: {exc}") from exc
+
+        time.sleep(_retry_delay_seconds(attempt, retry_after))
+
+    raise RuntimeError(f"Exhausted retries for {url}: {last_exc}")
+
+
 def call_chat_completion(
     messages: list[dict[str, str]],
     config: OpenAIChatConfig,

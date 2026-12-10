@@ -18,7 +18,11 @@ from verifier.models import VerificationTask, VerifierConfig
 from verifier.verifier import CVerifier
 
 from scripts.eval_baseline.evaluate import load_jsonl_dataset
-from scripts.eval_baseline.openai_client import OpenAIChatConfig, call_chat_completion
+from scripts.eval_baseline.openai_client import (
+    OpenAIChatConfig,
+    call_chat_completion,
+    call_chat_completion_n,
+)
 
 from .endpoint import (
     EndpointSpec,
@@ -298,6 +302,69 @@ def collect_teacher_rollouts(
     return all_records
 
 
+def _sample_batched_rollouts(
+    row: dict[str, Any],
+    *,
+    role: str,
+    sample_indices: list[int],
+    chat_config: OpenAIChatConfig,
+    verifier: CVerifier,
+    verify_pool: ThreadPoolExecutor | None = None,
+) -> list[dict[str, Any]]:
+    """Sample ``len(sample_indices)`` completions in ONE shared-prefill API call and score them."""
+    messages = build_rollout_messages(row)
+    t0 = time.perf_counter()
+    outputs: list[Any] = []
+    api_error = ""
+    try:
+        outputs = call_chat_completion_n(messages, chat_config, n=len(sample_indices))
+    except Exception as exc:
+        api_error = str(exc)
+    elapsed_s = time.perf_counter() - t0
+    per_sample_elapsed = elapsed_s / max(1, len(sample_indices))
+
+    if api_error:
+        return [
+            _score_rollout_output(
+                row=row,
+                role=role,
+                model_name=chat_config.model,
+                sample_index=idx,
+                raw_response="",
+                prompt_tokens=None,
+                completion_tokens=None,
+                finish_reason=None,
+                elapsed_s=per_sample_elapsed,
+                api_error=api_error,
+                verifier=verifier,
+            )
+            for idx in sample_indices
+        ]
+
+    def _score_one(idx: int, out: Any) -> dict[str, Any]:
+        return _score_rollout_output(
+            row=row,
+            role=role,
+            model_name=chat_config.model,
+            sample_index=idx,
+            raw_response=out.raw_response_text,
+            prompt_tokens=out.prompt_tokens,
+            completion_tokens=out.completion_tokens,
+            finish_reason=out.finish_reason,
+            elapsed_s=per_sample_elapsed,
+            api_error="",
+            verifier=verifier,
+        )
+
+    if verify_pool is not None and len(sample_indices) > 1:
+        futs = [
+            verify_pool.submit(_score_one, idx, out)
+            for idx, out in zip(sample_indices, outputs, strict=True)
+        ]
+        return [f.result() for f in futs]
+    return [_score_one(idx, out) for idx, out in zip(sample_indices, outputs, strict=True)]
+
+
 def collect_student_rollouts(
     tasks: list[dict[str, Any]],
     *,
@@ -307,6 +374,8 @@ def collect_student_rollouts(
     concurrency: int = 1,
     verifier: CVerifier,
     resume: bool = False,
+    batch_n: bool = False,
+    verify_workers: int | None = None,
 ) -> list[dict[str, Any]]:
     """Sample K Student rollouts per task and score every completion with ``CVerifier``."""
     validate_open_weight_model(endpoint_spec.model)
@@ -320,13 +389,6 @@ def collect_student_rollouts(
         (str(r["func_id"]), str(r.get("opt_level", "")), int(r.get("sample_index", -1)))
         for r in existing
     }
-    work: list[tuple[dict[str, Any], int]] = []
-    for row in tasks:
-        fid = str(row["func_id"])
-        opt = str(row.get("opt_level", ""))
-        for idx in range(n_samples):
-            if (fid, opt, idx) not in existing_keys:
-                work.append((row, idx))
 
     all_records = list(existing)
     lock = threading.Lock()
@@ -334,36 +396,105 @@ def collect_student_rollouts(
     mode = "a" if (resume and output_path.is_file()) else "w"
     start_time = time.perf_counter()
 
-    with (
-        output_path.open(mode, encoding="utf-8") as fh,
-        ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool,
-    ):
-        futs = {
-            pool.submit(
-                _sample_single_rollout,
-                row,
-                role="student",
-                sample_index=idx,
-                chat_config=chat_config,
-                verifier=verifier,
-            ): (row["func_id"], row.get("opt_level", ""), idx)
-            for row, idx in work
-        }
-        for done_cnt, fut in enumerate(as_completed(futs), start=1):
-            rec = fut.result()
-            with lock:
-                all_records.append(rec)
-                fh.write(json.dumps(rec) + "\n")
-                fh.flush()
-            if done_cnt % 5 == 0 or done_cnt == len(work):
-                elapsed = time.perf_counter() - start_time
-                eta = (elapsed / done_cnt) * max(0, len(work) - done_cnt)
-                print(  # noqa: T201
-                    f"[student {done_cnt}/{len(work)}] reward={rec['reward']:.2f} "
-                    f"eta={eta:.0f}s",
-                    file=sys.stderr,
-                    flush=True,
-                )
+    if batch_n:
+        pending_groups: list[tuple[dict[str, Any], list[int]]] = []
+        for row in tasks:
+            fid = str(row["func_id"])
+            opt = str(row.get("opt_level", ""))
+            missing = [idx for idx in range(n_samples) if (fid, opt, idx) not in existing_keys]
+            if missing:
+                pending_groups.append((row, missing))
+
+        total_samples = sum(len(m) for _, m in pending_groups)
+        resolved_verify_workers = (
+            max(1, verify_workers)
+            if verify_workers is not None
+            else min(32, max(8, os.cpu_count() or 8))
+        )
+        done_samples = 0
+        with (
+            output_path.open(mode, encoding="utf-8") as fh,
+            ThreadPoolExecutor(max_workers=resolved_verify_workers) as verify_pool,
+            ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool,
+        ):
+            futs = {
+                pool.submit(
+                    _sample_batched_rollouts,
+                    row,
+                    role="student",
+                    sample_indices=missing,
+                    chat_config=chat_config,
+                    verifier=verifier,
+                    verify_pool=verify_pool,
+                ): (row["func_id"], row.get("opt_level", ""), len(missing))
+                for row, missing in pending_groups
+            }
+            for done_tasks, fut in enumerate(as_completed(futs), start=1):
+                batch_recs = fut.result()
+                with lock:
+                    for rec in batch_recs:
+                        all_records.append(rec)
+                        fh.write(json.dumps(rec) + "\n")
+                    fh.flush()
+                    done_samples += len(batch_recs)
+                if done_tasks % 5 == 0 or done_tasks == len(pending_groups):
+                    elapsed = time.perf_counter() - start_time
+                    eta = (elapsed / done_tasks) * max(0, len(pending_groups) - done_tasks)
+                    n_pass = sum(
+                        1
+                        for r in batch_recs
+                        if not r.get("truncated")
+                        and r.get("compiled")
+                        and r.get("status") == "ok"
+                        and int(r.get("total_cases") or 0) > 0
+                        and int(r.get("passed_cases") or 0) == int(r.get("total_cases") or 0)
+                    )
+                    print(  # noqa: T201
+                        f"[student-batch {done_tasks}/{len(pending_groups)} tasks, "
+                        f"{done_samples}/{total_samples} samples] "
+                        f"last_pass={n_pass}/{len(batch_recs)} eta={eta:.0f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+    else:
+        work: list[tuple[dict[str, Any], int]] = []
+        for row in tasks:
+            fid = str(row["func_id"])
+            opt = str(row.get("opt_level", ""))
+            for idx in range(n_samples):
+                if (fid, opt, idx) not in existing_keys:
+                    work.append((row, idx))
+
+        with (
+            output_path.open(mode, encoding="utf-8") as fh,
+            ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool,
+        ):
+            futs = {
+                pool.submit(
+                    _sample_single_rollout,
+                    row,
+                    role="student",
+                    sample_index=idx,
+                    chat_config=chat_config,
+                    verifier=verifier,
+                ): (row["func_id"], row.get("opt_level", ""), idx)
+                for row, idx in work
+            }
+            for done_cnt, fut in enumerate(as_completed(futs), start=1):
+                rec = fut.result()
+                with lock:
+                    all_records.append(rec)
+                    fh.write(json.dumps(rec) + "\n")
+                    fh.flush()
+                if done_cnt % 5 == 0 or done_cnt == len(work):
+                    elapsed = time.perf_counter() - start_time
+                    eta = (elapsed / done_cnt) * max(0, len(work) - done_cnt)
+                    print(  # noqa: T201
+                        f"[student {done_cnt}/{len(work)}] reward={rec['reward']:.2f} "
+                        f"eta={eta:.0f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     def _sort_key(r: dict[str, Any]) -> tuple[str, str, int]:
         return (
@@ -466,6 +597,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=6,
         help="Student samples/task (default: 6).",
     )
+    parser.add_argument(
+        "--student-batch-n",
+        action="store_true",
+        help=(
+            "Send 1 shared-prefill request per task with OpenAI n=K instead of K separate calls."
+        ),
+    )
+    parser.add_argument(
+        "--verify-workers",
+        type=int,
+        default=None,
+        help="Worker threads for parallel CVerifier compilation/execution under --student-batch-n.",
+    )
     return parser
 
 
@@ -505,6 +649,8 @@ def main(argv: list[str] | None = None) -> int:
             concurrency=args.concurrency,
             verifier=verifier,
             resume=args.resume,
+            batch_n=bool(args.student_batch_n),
+            verify_workers=args.verify_workers,
         )
         print(f"Student rollouts saved: {len(s_recs)} -> {args.student_output}")  # noqa: T201
 

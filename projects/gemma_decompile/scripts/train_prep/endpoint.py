@@ -157,6 +157,7 @@ class EndpointSpec:
     timeout_s: float = 300.0
     max_retries: int = 3
     reasoning_effort: str | None = None
+    skip_special_tokens: bool | None = None
     stream: bool = False
 
     def __post_init__(self) -> None:
@@ -177,6 +178,8 @@ class EndpointSpec:
             extra_body["top_k"] = self.top_k
         if self.reasoning_effort and self.reasoning_effort.strip():
             extra_body["reasoning_effort"] = self.reasoning_effort.strip()
+        if self.skip_special_tokens is not None:
+            extra_body["skip_special_tokens"] = bool(self.skip_special_tokens)
 
         env_name = (self.api_key_env or "").strip()
         if env_name.lower() == "gcloud":
@@ -274,6 +277,15 @@ def add_endpoint_cli_args(
         help=f"Optional reasoning_effort hint for {role} (default: omitted).",
     )
     parser.add_argument(
+        f"{prefix}-skip-special-tokens",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            f"Optional vLLM skip_special_tokens override for {role} "
+            "(pass --no-*-skip-special-tokens to preserve <|channel>thought...<channel|>)."
+        ),
+    )
+    parser.add_argument(
         f"{prefix}-stream",
         action=argparse.BooleanOptionalAction,
         default=default_stream,
@@ -295,5 +307,6 @@ def endpoint_spec_from_args(args: argparse.Namespace, role: str) -> EndpointSpec
         max_tokens=getattr(args, f"{role}_max_tokens"),
         timeout_s=getattr(args, f"{role}_timeout"),
         reasoning_effort=getattr(args, f"{role}_reasoning_effort"),
+        skip_special_tokens=getattr(args, f"{role}_skip_special_tokens", None),
         stream=bool(getattr(args, f"{role}_stream")),
     )
