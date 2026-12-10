@@ -6,7 +6,7 @@ repository after Stage-2 Student K=6 rollout collection without re-uploading ``s
 
 Example:
     python projects/gemma_decompile/scripts/train_prep/upload_hf_datasets.py \\
-        --data-root C:/Users/hatun/HaloCompetition/data
+        --data-root /path/to/data
 """
 
 from __future__ import annotations

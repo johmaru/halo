@@ -105,7 +105,8 @@ partner:
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
 final_review: false
-trajectories: []
+trajectories:
+  - "https://huggingface.co/datasets/johmaru/gemma-decompile-trajectories/resolve/main/trajectories.tar.gz"
 builds_on:
   - "google/gemma-4-E4B-it (Google DeepMind, Gemma Terms of Use) — base model"
   - "google/gemma-4-26B-A4B-it (Google DeepMind, Gemma Terms of Use) — cross-scale ablation model"
@@ -113,7 +114,7 @@ builds_on:
   - "vLLM (public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0, Apache-2.0) — rollout generation and evaluation serving"
   - "NSA Ghidra (Apache-2.0) — headless decompilation pseudo-C generation for dataset synthesis"
   - "LLVM Clang 18 / GNU GCC (Apache-2.0-with-LLVM-exception / GPL-3.0) — C11 execution verifier"
-writeup: ""
+writeup: "https://huggingface.co/spaces/johmaru/halo-gemma4-decompile-writeup"
 artifacts:
   - "projects/gemma_decompile/reports/submission/e4b_3repeat_summary.json"
   - "projects/gemma_decompile/reports/submission/e4b_3repeat_summary.md"
