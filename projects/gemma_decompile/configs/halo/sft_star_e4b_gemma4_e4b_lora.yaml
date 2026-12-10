@@ -1,0 +1,65 @@
+# Verified Hybrid Decompilation — STaR Format-Preserving Cold-Start SFT LoRA (Gemma-4 E4B-it, Dense, Thinking OFF)
+# Trains LoRA (r=64) on 1:1 mix of:
+#   - Base E4B-native STaR rationalizations of hard tasks (E4B <=1/6 & 26B r=1.0; hint-free, pre-fence >=400 chars,
+#     cmt_ratio <=25%, re-verified reward=1.0 by clang-18)
+#   - Base E4B's own clean pre-fence reward=1.0 self-replay trajectories
+# Uses gemma4-text-thinking-toggle.jinja + assistant_message_template: "<|turn>model\n" so prompt tokens are 100%
+# masked (-100) while full pre-fence analysis + ```c block + closing <turn|> EOS are supervised at conservative lr=6e-6.
+# Launch: halo launch sft projects/gemma_decompile/configs/halo/sft_star_e4b_gemma4_e4b_lora.yaml
+
+# --- Model & Chat Template ---
+model_name_or_path: google/gemma-4-E4B-it
+chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-toggle.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+# --- Dataset (isolated PRIVATE experiment repo; frozen Public johmaru/gemma-decompile-halo untouched) ---
+dataset: johmaru/gemma-decompile-halo-v3-exp:sft_star_e4b
+conversation_field: messages
+packing: false
+max_length: 20480
+
+# --- PEFT (LoRA, vision/audio towers auto-excluded; lm_head excluded) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training (~500-600 train rows / grad_accum 8 = ~65-75 steps/epoch; conservative lr=6e-6) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+num_train_epochs: 1.0
+learning_rate: 6.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 6
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/sft-star-e4b-lora
+save_steps: 35
+eval_strategy: steps
+eval_steps: 35
+save_total_limit: 4
+save_only_model: true
+
+# --- Logging & DataLoader ---
+logging_steps: 1
+logging_first_step: true
+report_to: "none"
+remove_unused_columns: false
+dataloader_num_workers: 2
+
+# --- Tokens & Completion Masking ---
+train_on_completions_only: true
+assistant_message_template: "<|turn>model\n"
+pad_token: <pad>
