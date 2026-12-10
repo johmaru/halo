@@ -428,21 +428,26 @@ def _evaluate_model_hf(
         torch.manual_seed(seed)
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
-        preds: list[dict[str, Any]] = []
-        for start in range(0, len(rows), max(1, hf_batch_size)):
-            chunk = rows[start : start + max(1, hf_batch_size)]
-            prompts = [
-                tokenizer.apply_chat_template(
-                    build_decompile_messages(
-                        symbol_name=_infer_symbol_name(r),
-                        asm=str(r["asm"]),
-                        ghidra_pseudo_c=str(r["ghidra_pseudo_c"]),
-                    ),
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-                for r in chunk
-            ]
+        preds_by_idx: dict[int, dict[str, Any]] = {}
+        indexed_prompts: list[tuple[int, dict[str, Any], str]] = []
+        for idx_row, r in enumerate(rows):
+            prompt_str = tokenizer.apply_chat_template(
+                build_decompile_messages(
+                    symbol_name=_infer_symbol_name(r),
+                    asm=str(r["asm"]),
+                    ghidra_pseudo_c=str(r["ghidra_pseudo_c"]),
+                ),
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            indexed_prompts.append((idx_row, r, prompt_str))
+        # Sort by prompt length to minimize left-padding waste across batched decoding.
+        indexed_prompts.sort(key=lambda item: len(item[2]))
+
+        batch_sz = max(1, hf_batch_size)
+        for start in range(0, len(indexed_prompts), batch_sz):
+            chunk = indexed_prompts[start : start + batch_sz]
+            prompts = [item[2] for item in chunk]
             enc = tokenizer(prompts, return_tensors="pt", padding=True).to(hf_model.device)
             prompt_len = enc["input_ids"].shape[1]
             gen_kwargs: dict[str, Any] = {
@@ -454,40 +459,50 @@ def _evaluate_model_hf(
                 gen_kwargs["temperature"] = temperature
             with torch.no_grad():
                 out_ids = hf_model.generate(**enc, **gen_kwargs)
-            for idx, r in enumerate(chunk):
-                gen_tokens = out_ids[idx, prompt_len:]
+            raw_texts: list[str] = []
+            comp_lens: list[int] = []
+            finish_reasons: list[str] = []
+            vtasks: list[VerificationTask] = []
+            for local_idx, (_, r, _) in enumerate(chunk):
+                gen_tokens = out_ids[local_idx, prompt_len:]
                 # Strip trailing pad tokens to determine true completion length.
                 non_pad = (gen_tokens != tokenizer.pad_token_id).nonzero(as_tuple=False)
                 comp_len = int(non_pad[-1].item()) + 1 if non_pad.numel() > 0 else 0
                 raw_text = tokenizer.decode(gen_tokens[:comp_len], skip_special_tokens=True)
-                finish_reason = "length" if comp_len >= max_tokens else "stop"
-                vtask = VerificationTask(
-                    func_id=str(r["func_id"]),
-                    test_harness=str(r["test_harness"]),
-                    expected_tests=int(r["expected_tests"]),
-                    shared_header=str(r.get("shared_header") or ""),
-                    opt_level=str(r.get("opt_level") or ""),
+                raw_texts.append(raw_text)
+                comp_lens.append(comp_len)
+                finish_reasons.append("length" if comp_len >= max_tokens else "stop")
+                vtasks.append(
+                    VerificationTask(
+                        func_id=str(r["func_id"]),
+                        test_harness=str(r["test_harness"]),
+                        expected_tests=int(r["expected_tests"]),
+                        shared_header=str(r.get("shared_header") or ""),
+                        opt_level=str(r.get("opt_level") or ""),
+                    )
                 )
-                res = verifier.verify(raw_text, vtask)
-                preds.append(
-                    {
-                        "func_id": str(r["func_id"]),
-                        "opt_level": str(r.get("opt_level") or ""),
-                        "category": str(r.get("category") or ""),
-                        "status": res.status,
-                        "compiled": res.compiled,
-                        "warning_count": res.warning_count,
-                        "ghidra_artifacts": list(res.ghidra_artifacts),
-                        "safety_violations": list(res.safety_violations),
-                        "passed_cases": res.passed_cases,
-                        "total_cases": res.total_cases,
-                        "reward": res.reward,
-                        "finish_reason": finish_reason,
-                        "completion_tokens": comp_len,
-                        "response": raw_text,
-                        "api_error": "",
-                    }
-                )
+            vresults = verifier.verify_batch(raw_texts, vtasks)
+            for (orig_idx, r, _), res, raw_text, comp_len, finish_reason in zip(
+                chunk, vresults, raw_texts, comp_lens, finish_reasons, strict=True
+            ):
+                preds_by_idx[orig_idx] = {
+                    "func_id": str(r["func_id"]),
+                    "opt_level": str(r.get("opt_level") or ""),
+                    "category": str(r.get("category") or ""),
+                    "status": res.status,
+                    "compiled": res.compiled,
+                    "warning_count": res.warning_count,
+                    "ghidra_artifacts": list(res.ghidra_artifacts),
+                    "safety_violations": list(res.safety_violations),
+                    "passed_cases": res.passed_cases,
+                    "total_cases": res.total_cases,
+                    "reward": res.reward,
+                    "finish_reason": finish_reason,
+                    "completion_tokens": comp_len,
+                    "response": raw_text,
+                    "api_error": "",
+                }
+        preds = [preds_by_idx[i] for i in range(len(rows))]
         pred_path.parent.mkdir(parents=True, exist_ok=True)
         pred_path.write_text(
             "\n".join(json.dumps(p) for p in preds) + "\n",
@@ -620,7 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory fraction."
     )
     parser.add_argument(
-        "--hf-batch-size", type=int, default=4, help="Batch size for --backend hf fallback."
+        "--hf-batch-size", type=int, default=16, help="Batch size for --backend hf fallback."
     )
     parser.add_argument("--compiler", default=None, help="Optional explicit clang/gcc binary.")
     parser.add_argument("--limit", type=int, default=None, help="Optional per-suite row cap.")
