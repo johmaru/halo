@@ -36,6 +36,7 @@ DEFAULT_OFFLINE_GRPO_NAME = "offline_grpo"
 VALID_REWARD_PROFILES: tuple[str, ...] = ("default", "strict_pass_gated")
 STRICT_PASS_REWARD_THRESHOLD = 0.95
 STRICT_FAIL_REWARD_CEILING = 0.05
+VALID_KL_ANCHOR_LENGTH_POLICIES: tuple[str, ...] = ("shortest", "median")
 _SIGN_PURITY_EPS = 1e-9
 _SAFE_OFFLINE_GRPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
@@ -50,8 +51,12 @@ def validate_offline_grpo_name(name: str) -> str:
     return name
 
 
-def compute_strict_pass_gated_reward(rec: Mapping[str, Any]) -> float:
-    """Compute strict pass-gated Offline GRPO reward in ``{1.00, 0.95, 0.05, 0.00}``.
+def compute_strict_pass_gated_reward(
+    rec: Mapping[str, Any],
+    *,
+    compile_ok_reward: float = STRICT_FAIL_REWARD_CEILING,
+) -> float:
+    """Compute strict pass-gated Offline GRPO reward in ``{1.00, 0.95, compile_ok_reward, 0.00}``.
 
     Tiers:
     - ``1.00``: not truncated, compiled, ``status == "ok"``, ``total_cases > 0``,
@@ -59,8 +64,9 @@ def compute_strict_pass_gated_reward(rec: Mapping[str, Any]) -> float:
       ``ghidra_artifacts`` / ``safety_violations`` / ``compliance_violations``.
     - ``0.95``: passed all tests cleanly (``status == "ok"``, ``compiled``, not truncated,
       no ``safety_violations``) but with warnings or cleanliness issues.
-    - ``0.05``: not truncated, compiled, ``status == "ok"``, no ``safety_violations``,
-      ``total_cases > 0``, and ``passed_cases < total_cases``.
+    - ``compile_ok_reward`` (default ``0.05``, e.g. ``0.15`` for v3): not truncated, compiled,
+      ``status == "ok"``, no ``safety_violations``, ``total_cases > 0``, and
+      ``passed_cases < total_cases``.
     - ``0.00``: all other failures (compile error, crash, timeout, safety violation,
       harness error, format error, truncation / ``finish_reason == "length"``, API error).
     """
@@ -89,7 +95,7 @@ def compute_strict_pass_gated_reward(rec: Mapping[str, Any]) -> float:
         )
         return 1.0 if is_clean else 0.95
     if 0 <= passed_cases < total_cases:
-        return 0.05
+        return float(compile_ok_reward)
     return 0.0
 
 
@@ -98,17 +104,18 @@ def assert_strict_pass_gated_sign_purity(
     *,
     func_id: str = "",
     opt_level: str = "",
+    fail_reward_ceiling: float = STRICT_FAIL_REWARD_CEILING,
 ) -> None:
     """Mechanically assert sign purity: every pass ``> mean`` and every fail ``< mean``."""
     label = f"({func_id}, {opt_level})" if func_id or opt_level else "group"
     if len(rewards) < 2:
         raise AssertionError(f"Sign-purity failure for {label}: group size {len(rewards)} < 2")
     pass_rewards = [float(r) for r in rewards if float(r) >= STRICT_PASS_REWARD_THRESHOLD]
-    fail_rewards = [float(r) for r in rewards if float(r) <= STRICT_FAIL_REWARD_CEILING]
+    fail_rewards = [float(r) for r in rewards if float(r) <= fail_reward_ceiling + _SIGN_PURITY_EPS]
     if len(pass_rewards) + len(fail_rewards) != len(rewards):
         raise AssertionError(
             f"Sign-purity failure for {label}: rewards outside gated bands "
-            f"{{<=0.05, >=0.95}}: {list(rewards)}"
+            f"{{<={fail_reward_ceiling:.2f}, >=0.95}}: {list(rewards)}"
         )
     if not pass_rewards or not fail_rewards:
         raise AssertionError(
@@ -152,16 +159,24 @@ def select_all_pass_kl_anchor(
     chosen: Sequence[Mapping[str, Any]],
     completions: Sequence[list[dict[str, str]]],
     rewards: Sequence[float],
+    *,
+    length_policy: str = "shortest",
 ) -> tuple[list[dict[str, str]], float, bool]:
     """Select one ``K=1`` KL-anchor trajectory from an ``all_pass`` group.
 
     Priority:
-    1. Shortest clean trajectory (``reward >= 1.0 - 1e-9`` and ``warning_count == 0``).
+    1. Clean trajectory (``reward >= 1.0 - 1e-9`` and ``warning_count == 0``),
+       chosen by ``length_policy`` (``"shortest"`` or lower-``"median"`` length).
     2. Fallback when no 0-warning clean trajectory exists: minimum ``warning_count``,
        highest gated reward, then shortest completion text (guaranteeing 0 dropped tasks).
 
     Returns ``(completion, reward, used_warn_fallback)``.
     """
+    if length_policy not in VALID_KL_ANCHOR_LENGTH_POLICIES:
+        raise ValueError(
+            f"Unsupported length_policy {length_policy!r}; expected one of "
+            f"{VALID_KL_ANCHOR_LENGTH_POLICIES}"
+        )
     if not (len(chosen) == len(completions) == len(rewards) and len(chosen) >= 1):
         raise ValueError("select_all_pass_kl_anchor requires non-empty aligned sequences")
 
@@ -171,9 +186,14 @@ def select_all_pass_kl_anchor(
         if float(rw) >= 1.0 - _SIGN_PURITY_EPS and int(rec.get("warning_count") or 0) == 0
     ]
     if clean_indices:
-        best_idx = min(
+        sorted_clean = sorted(
             clean_indices,
             key=lambda i: (len(completions[i][0]["content"]), i),
+        )
+        best_idx = (
+            sorted_clean[(len(sorted_clean) - 1) // 2]
+            if length_policy == "median"
+            else sorted_clean[0]
         )
         return completions[best_idx], float(rewards[best_idx]), False
 
@@ -559,7 +579,9 @@ def build_halo_datasets(
     preserve_raw_response: bool = False,
     only_offline_grpo: bool = False,
     reward_profile: str = "default",
+    compile_ok_reward: float = STRICT_FAIL_REWARD_CEILING,
     include_all_pass_kl_anchor: bool = False,
+    kl_anchor_length_policy: str = "shortest",
     offline_grpo_name: str = DEFAULT_OFFLINE_GRPO_NAME,
     max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
     export_hf_datasets: bool = True,
@@ -579,6 +601,16 @@ def build_halo_datasets(
     if reward_profile not in VALID_REWARD_PROFILES:
         raise ValueError(
             f"Unsupported reward_profile {reward_profile!r}; expected one of {VALID_REWARD_PROFILES}"
+        )
+    if not (0.0 <= compile_ok_reward < STRICT_PASS_REWARD_THRESHOLD):
+        raise ValueError(
+            f"compile_ok_reward must be in [0.0, {STRICT_PASS_REWARD_THRESHOLD}), "
+            f"got {compile_ok_reward}"
+        )
+    if kl_anchor_length_policy not in VALID_KL_ANCHOR_LENGTH_POLICIES:
+        raise ValueError(
+            f"Unsupported kl_anchor_length_policy {kl_anchor_length_policy!r}; expected one of "
+            f"{VALID_KL_ANCHOR_LENGTH_POLICIES}"
         )
     if include_all_pass_kl_anchor and reward_profile != "strict_pass_gated":
         raise ValueError(
@@ -838,7 +870,7 @@ def build_halo_datasets(
                 )
                 completions.append([{"role": "assistant", "content": comp_text}])
                 sample_reward = (
-                    compute_strict_pass_gated_reward(rec)
+                    compute_strict_pass_gated_reward(rec, compile_ok_reward=compile_ok_reward)
                     if reward_profile == "strict_pass_gated"
                     else float(rec["reward"])
                 )
@@ -869,7 +901,10 @@ def build_halo_datasets(
                         off_drop_all_pass += 1
                         continue
                     anchor_comp, anchor_rew, used_warn_fb = select_all_pass_kl_anchor(
-                        chosen, completions, rewards
+                        chosen,
+                        completions,
+                        rewards,
+                        length_policy=kl_anchor_length_policy,
                     )
                     completions = [anchor_comp]
                     rewards = [anchor_rew]
@@ -885,7 +920,12 @@ def build_halo_datasets(
                     off_pass_count_histogram[str(num_pass)] += 1
                     off_reward_tier_counts[f"{anchor_rew:.2f}"] += 1
                 else:
-                    assert_strict_pass_gated_sign_purity(rewards, func_id=fid, opt_level=opt)
+                    assert_strict_pass_gated_sign_purity(
+                        rewards,
+                        func_id=fid,
+                        opt_level=opt,
+                        fail_reward_ceiling=compile_ok_reward,
+                    )
                     spread = max(rewards) - min(rewards)
                     off_pass_count_histogram[str(num_pass)] += 1
                     for r in rewards:
@@ -1209,13 +1249,32 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--compile-ok-reward",
+        type=float,
+        default=STRICT_FAIL_REWARD_CEILING,
+        help=(
+            "Reward assigned to compiling-but-failing completions under "
+            f"--reward-profile strict_pass_gated (default: {STRICT_FAIL_REWARD_CEILING}; "
+            "use 0.15 for v3 to sharpen compile-fail penalty while preserving sign purity)."
+        ),
+    )
+    parser.add_argument(
         "--include-all-pass-kl-anchor",
         action=argparse.BooleanOptionalAction,
         default=False,
         help=(
             "Under --reward-profile strict_pass_gated, retain all-pass (K/K) tasks as K=1 "
-            "zero-advantage KL-anchor rows (shortest 0-warning clean trajectory, with min-warning "
+            "zero-advantage KL-anchor rows (0-warning clean trajectory, with min-warning "
             "shortest fallback). Requires drop_degenerate_groups: false in Halo config."
+        ),
+    )
+    parser.add_argument(
+        "--kl-anchor-length-policy",
+        choices=VALID_KL_ANCHOR_LENGTH_POLICIES,
+        default="shortest",
+        help=(
+            "How to choose among 0-warning clean trajectories for K=1 KL anchors: "
+            "'shortest' (default) or 'median' (lower-median length)."
         ),
     )
     parser.add_argument(
@@ -1273,7 +1332,9 @@ def main(argv: list[str] | None = None) -> int:
         preserve_raw_response=args.preserve_raw_response,
         only_offline_grpo=args.only_offline_grpo,
         reward_profile=args.reward_profile,
+        compile_ok_reward=args.compile_ok_reward,
         include_all_pass_kl_anchor=args.include_all_pass_kl_anchor,
+        kl_anchor_length_policy=args.kl_anchor_length_policy,
         offline_grpo_name=args.offline_grpo_name,
         max_prompt_chars=args.max_prompt_chars,
         export_hf_datasets=args.export_hf_datasets,

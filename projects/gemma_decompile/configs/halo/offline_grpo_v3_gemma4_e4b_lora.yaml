@@ -1,0 +1,69 @@
+# Verified Hybrid Decompilation — Offline GRPO v3 LoRA (Gemma-4 E4B-it, Dense, Thinking OFF)
+# Controlled 3-point upgrade over v2 on identical Base E4B K=6 rollouts (isolated PRIVATE experiment repo):
+#   1. loss_type: grpo (sequence-length normalization removes 1.098x DAPO negative-length bias -> 1.000x)
+#   2. Strict sign-guaranteed rewards {1.00, 0.95, 0.15, 0.00} (2.47x sharper compile-fail penalty, 0 sign violations)
+#   3. K=1 median-length 0-warning KL anchors on all_pass groups (drop_degenerate_groups: false) + kl_beta=0.06, lr=1.2e-5
+# Launch: halo launch grpo/offline projects/gemma_decompile/configs/halo/offline_grpo_v3_gemma4_e4b_lora.yaml
+
+# --- Model ---
+model_name_or_path: google/gemma-4-E4B-it
+attn_implementation: sdpa
+
+# --- Dataset (isolated PRIVATE experiment repo; frozen Public johmaru/gemma-decompile-halo untouched) ---
+dataset: johmaru/gemma-decompile-halo-v3-exp:offline_grpo_v3
+
+# --- Offline GRPO v3 Hyperparameters ---
+use_chunked_grpo_logprobs: true
+loss_type: grpo
+advantage_method: z_norm
+best_completion_emphasis: 0.0
+kl_beta: 0.06
+initial_min_log_prob: -0.5
+min_log_prob: -1.8
+drop_degenerate_groups: false
+
+# --- Sequence Lengths ---
+max_prompt_length: 14336
+max_completion_length: 8256
+
+# --- PEFT (LoRA, lm_head excluded for chunked GRPO logprobs) ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training (407 train groups: 371 mixed x 6 + 36 K=1 anchors = 2,262 rows / grad_accum 8 = ~282 steps) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+learning_rate: 1.2e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+
+# --- Checkpointing & Evaluation (1/3 epoch cadence: ckpt-95, ckpt-190, final ckpt-282 all retained) ---
+output_dir: checkpoints/offline-grpo-v3-gemma4-e4b-lora
+save_steps: 95
+eval_strategy: steps
+eval_steps: 95
+save_total_limit: 5
+save_only_model: true
+
+# --- Logging & Data ---
+logging_steps: 1
+logging_first_step: true
+report_to: "none"
+generate_eval_examples: false
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

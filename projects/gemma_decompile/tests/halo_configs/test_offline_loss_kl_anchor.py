@@ -88,12 +88,13 @@ def _load_halo_offline_loss_module() -> types.ModuleType:
                 sys.modules[name] = orig
 
 
-def test_real_halo_offline_loss_all_k1_zero_advantage_train_and_eval() -> None:
+@pytest.mark.parametrize("loss_type", ["dapo", "grpo"])
+def test_real_halo_offline_loss_all_k1_zero_advantage_train_and_eval(loss_type: str) -> None:
     """Execute Halo's real offline_loss.py on an all-K=1 advantage==0 batch (train & eval)."""
     torch = pytest.importorskip("torch")
     mod = _load_halo_offline_loss_module()
 
-    beta = 0.08
+    beta = 0.06 if loss_type == "grpo" else 0.08
     token_logps = torch.tensor(
         [[-1.2, -0.5, -2.1, -0.8], [-0.4, -1.7, -0.9, -0.3]],
         dtype=torch.float32,
@@ -107,7 +108,7 @@ def test_real_halo_offline_loss_all_k1_zero_advantage_train_and_eval() -> None:
     advantages = torch.zeros(2, dtype=torch.float32)
     group_sizes = torch.ones(2, dtype=torch.long)
 
-    # 1. Train path: step-wide DAPO normalizer + clamp_negative_advantage_logps + offline_token_objective.
+    # 1. Train path: step-wide normalizer + clamp_negative_advantage_logps + offline_token_objective.
     clamped_logps = mod.clamp_negative_advantage_logps(token_logps, advantages, -1.8)
     clamped_ref_in = mod.clamp_negative_advantage_logps(ref_logps, advantages, -1.8)
     assert torch.equal(clamped_logps.detach(), token_logps.detach())
@@ -125,14 +126,15 @@ def test_real_halo_offline_loss_all_k1_zero_advantage_train_and_eval() -> None:
     assert "kl" in sample_values
 
     step_normalizer = mod.offline_loss_normalizer(
-        mask.sum(dim=1), group_sizes, loss_type="dapo", max_completion_length=8256
+        mask.sum(dim=1), group_sizes, loss_type=loss_type, max_completion_length=8256
     )
-    assert step_normalizer.item() == pytest.approx(5.0)
+    expected_norm = 5.0 if loss_type == "dapo" else 2.0
+    assert step_normalizer.item() == pytest.approx(expected_norm)
     train_loss = mod.offline_loss(
         per_token_loss,
         mask,
         group_sizes,
-        loss_type="dapo",
+        loss_type=loss_type,
         max_completion_length=8256,
         normalizer=step_normalizer,
     )
@@ -151,7 +153,7 @@ def test_real_halo_offline_loss_all_k1_zero_advantage_train_and_eval() -> None:
             per_token_loss.detach(),
             mask,
             group_sizes,
-            loss_type="dapo",
+            loss_type=loss_type,
             max_completion_length=8256,
             normalizer=None,
         )
