@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import jinja2
 import pytest
+import yaml
 from prompts.decompile import build_decompile_messages
 from scripts.eval_baseline.openai_client import OpenAIChatConfig, call_chat_completion_n
 from scripts.train.run_hf_job import (
@@ -20,7 +21,10 @@ from scripts.train.run_hf_job import (
     build_student_rollouts_command,
     build_vllm_thinking_probe_command,
 )
-from scripts.train_prep.build_halo_datasets import compute_strict_pass_gated_reward
+from scripts.train_prep.build_halo_datasets import (
+    build_halo_datasets,
+    compute_strict_pass_gated_reward,
+)
 from scripts.train_prep.endpoint import EndpointSpec
 from scripts.train_prep.generate_rollouts import _score_rollout_output, collect_student_rollouts
 from verifier.extractor import extract_c_code
@@ -642,3 +646,167 @@ def test_run_hf_job_thinking_on_batch_n_wiring() -> None:
     assert "Thinking-ON vLLM probe PASSED" in script
     assert "$GITHUB_TOKEN" not in script and "${GITHUB_TOKEN}" not in script
     assert "$HF_TOKEN" not in script and "${HF_TOKEN}" not in script
+
+
+def test_build_halo_datasets_preserve_thinking_and_v4_config(tmp_path: Path) -> None:
+    """Verify preserve_thinking keeps thought traces intact, zeroes unclosed/trunc, and renders cleanly."""
+    v4_yaml = (
+        PROJECT_ROOT / "configs" / "halo" / "offline_grpo_v4_thinking_on_gemma4_e4b_lora.yaml"
+    )
+    cfg = yaml.safe_load(v4_yaml.read_text(encoding="utf-8"))
+    assert cfg["dataset"] == "johmaru/gemma-decompile-halo-v3-exp:offline_grpo_thinking_on_v4"
+    assert cfg["chat_template"].endswith("gemma4-text-thinking-on.jinja")
+    assert cfg["force_chat_template"] is True
+    assert cfg["loss_type"] == "grpo"
+    assert cfg["kl_beta"] == 0.05
+    assert cfg["learning_rate"] == 1.0e-5
+    assert cfg["initial_min_log_prob"] == -0.5
+    assert cfg["min_log_prob"] == -1.8
+    assert cfg["drop_degenerate_groups"] is False
+    assert cfg["max_prompt_length"] == 14336
+    assert cfg["max_completion_length"] == 10240
+    assert cfg["report_to"] == "none"
+
+    tasks_path = tmp_path / "tasks.jsonl"
+    rollouts_path = tmp_path / "rollouts.jsonl"
+    split_path = tmp_path / "split.json"
+    out_dir = tmp_path / "out"
+
+    tasks = [
+        {
+            "func_id": "tr_mix_1",
+            "symbol_name": "f1",
+            "opt_level": "O2",
+            "category": "bitwise",
+            "asm": "mov eax, edi\nret",
+            "ghidra_pseudo_c": "int f1(int x) { return x; }",
+            "test_harness": "int main(void){return 0;}",
+            "expected_tests": 4,
+            "teacher_model": "google/gemma-4-31b-it",
+        },
+        {
+            "func_id": "tr_all_1",
+            "symbol_name": "f2",
+            "opt_level": "O1",
+            "category": "bitwise",
+            "asm": "mov eax, edi\nret",
+            "ghidra_pseudo_c": "int f2(int x) { return x; }",
+            "test_harness": "int main(void){return 0;}",
+            "expected_tests": 4,
+            "teacher_model": "google/gemma-4-31b-it",
+        },
+        {
+            "func_id": "val_mix_1",
+            "symbol_name": "f3",
+            "opt_level": "O3",
+            "category": "bitwise",
+            "asm": "mov eax, edi\nret",
+            "ghidra_pseudo_c": "int f3(int x) { return x; }",
+            "test_harness": "int main(void){return 0;}",
+            "expected_tests": 4,
+            "teacher_model": "google/gemma-4-31b-it",
+        },
+    ]
+    tasks_path.write_text("\n".join(json.dumps(t) for t in tasks) + "\n", encoding="utf-8")
+    split_path.write_text(
+        json.dumps({"train_func_ids": ["tr_mix_1", "tr_all_1"], "val_func_ids": ["val_mix_1"]}),
+        encoding="utf-8",
+    )
+
+    def _mk(
+        fid: str,
+        opt: str,
+        idx: int,
+        raw: str,
+        *,
+        compiled: bool = True,
+        status: str = "ok",
+        passed: int = 4,
+        warn: int = 0,
+        fr: str = "stop",
+        trunc: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "func_id": fid,
+            "opt_level": opt,
+            "sample_index": idx,
+            "model": "google/gemma-4-E4B-it",
+            "raw_response": raw,
+            "compiled": compiled,
+            "status": status,
+            "passed_cases": passed,
+            "total_cases": 4,
+            "warning_count": warn,
+            "ghidra_artifacts": [],
+            "safety_violations": [],
+            "compliance_violations": [],
+            "finish_reason": fr,
+            "truncated": trunc,
+            "reward": 1.0 if (compiled and status == "ok" and passed == 4 and not trunc) else 0.0,
+        }
+
+    ok_raw = "<|channel>thought\nTrace cleanly.\n<channel|>\n```c\nint f(int x) { return x; }\n```"
+    unclosed_raw = "<|channel>thought\nStill reasoning without closing..."
+    recs = [
+        # tr_mix_1: 1 clean pass (1.00), 1 warn pass (0.95), 1 wrong compiled (0.15),
+        # 1 unclosed thought (0.00), 1 length-truncated (0.00), 1 format_error (0.00)
+        _mk("tr_mix_1", "O2", 0, ok_raw, passed=4, warn=0),
+        _mk("tr_mix_1", "O2", 1, ok_raw, passed=4, warn=1),
+        _mk("tr_mix_1", "O2", 2, ok_raw, passed=2, warn=0),
+        _mk("tr_mix_1", "O2", 3, unclosed_raw, compiled=True, passed=4),
+        _mk("tr_mix_1", "O2", 4, ok_raw, passed=4, fr="length", trunc=True),
+        _mk("tr_mix_1", "O2", 5, ok_raw, compiled=False, status="format_error", passed=0),
+        # tr_all_1: 6/6 clean pass -> K=1 median anchor
+        *[_mk("tr_all_1", "O1", i, f"<|channel>thought\n{'x' * (10 * (i + 1))}\n<channel|>\n```c\nint f(int x){{return x;}}\n```") for i in range(6)],
+        # val_mix_1: 2 pass + 4 compile_ok fail
+        _mk("val_mix_1", "O3", 0, ok_raw, passed=4),
+        _mk("val_mix_1", "O3", 1, ok_raw, passed=4),
+        *[_mk("val_mix_1", "O3", i, ok_raw, passed=1) for i in range(2, 6)],
+    ]
+    rollouts_path.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    summary = build_halo_datasets(
+        tasks_path=tasks_path,
+        output_dir=out_dir,
+        student_rollouts_path=rollouts_path,
+        manifest_paths=(),
+        split_manifest_path=split_path,
+        group_size=6,
+        anchor_teacher=False,
+        preserve_raw_response=True,
+        preserve_thinking=True,
+        only_offline_grpo=True,
+        reward_profile="strict_pass_gated",
+        compile_ok_reward=0.15,
+        include_all_pass_kl_anchor=True,
+        kl_anchor_length_policy="median",
+        offline_grpo_name="offline_grpo_thinking_on_v4",
+        export_hf_datasets=False,
+    )
+    assert summary["offline_grpo"]["train_rows"] == 2
+    assert summary["offline_grpo"]["val_rows"] == 1
+    assert summary["offline_grpo"]["kl_anchor_groups"] == 1
+
+    train_rows = [
+        json.loads(line)
+        for line in (out_dir / "offline_grpo_thinking_on_v4_train.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    mix_row = next(r for r in train_rows if r["func_id"] == "tr_mix_1")
+    assert mix_row["rewards"] == [1.0, 0.95, 0.15, 0.0, 0.0, 0.0]
+
+    # Render every completion through gemma4-text-thinking-on.jinja: zero duplicate thought tags + valid <turn|>.
+    tok = _SyntheticGemma4Tokenizer(TEMPLATE_ON_PATH.read_text(encoding="utf-8"))
+    for comp in mix_row["completions"]:
+        text = comp[0]["content"]
+        assert text.startswith("<|channel>thought\n")
+        rendered = tok.apply_chat_template(
+            [*mix_row["prompt"], *comp],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        assert rendered.count("<|channel>thought") == 1
+        assert rendered.endswith("<turn|>\n")
+

@@ -55,6 +55,7 @@ def compute_strict_pass_gated_reward(
     rec: Mapping[str, Any],
     *,
     compile_ok_reward: float = STRICT_FAIL_REWARD_CEILING,
+    require_closed_thinking: bool = False,
 ) -> float:
     """Compute strict pass-gated Offline GRPO reward in ``{1.00, 0.95, compile_ok_reward, 0.00}``.
 
@@ -64,17 +65,22 @@ def compute_strict_pass_gated_reward(
       ``ghidra_artifacts`` / ``safety_violations`` / ``compliance_violations``.
     - ``0.95``: passed all tests cleanly (``status == "ok"``, ``compiled``, not truncated,
       no ``safety_violations``) but with warnings or cleanliness issues.
-    - ``compile_ok_reward`` (default ``0.05``, e.g. ``0.15`` for v3): not truncated, compiled,
+    - ``compile_ok_reward`` (default ``0.05``, e.g. ``0.15`` for v3/v4): not truncated, compiled,
       ``status == "ok"``, no ``safety_violations``, ``total_cases > 0``, and
       ``passed_cases < total_cases``.
     - ``0.00``: all other failures (compile error, crash, timeout, safety violation,
-      harness error, format error, truncation / ``finish_reason == "length"``, API error).
+      harness error, format error, unclosed thinking block when ``require_closed_thinking``,
+      truncation / ``finish_reason == "length"``, API error).
     """
     if rec.get("api_error"):
         return 0.0
     finish_reason = str(rec.get("finish_reason") or "").strip().lower()
     if bool(rec.get("truncated")) or finish_reason == "length":
         return 0.0
+    if require_closed_thinking:
+        raw_text = str(rec.get("raw_response") or "")
+        if "<|channel>thought" in raw_text and "<channel|>" not in raw_text:
+            return 0.0
     if bool(rec.get("safety_violations")):
         return 0.0
     if not bool(rec.get("compiled")):
@@ -316,14 +322,22 @@ def _select_student_completion_text(
     rec: Mapping[str, Any],
     *,
     preserve_raw_response: bool,
+    preserve_thinking: bool = False,
 ) -> str:
     """Select completion text for one Offline GRPO rollout sample.
 
-    When ``preserve_raw_response`` is True, keep the full ``raw_response.strip()``
-    (preserving pre-fence analysis alongside the C code block) unless thought
-    markers leaked or ``raw_response`` is empty, in which case fall back cleanly
-    to visible non-thinking text (never stripped ``clean_fenced_c``).
+    When ``preserve_thinking`` is True, keep ``raw_response.strip()`` verbatim
+    including ``<|channel>thought...<channel|>`` (stripping only defensive
+    trailing ``<turn|>`` / ``<eos>`` so the chat template never duplicates EOS).
+    When ``preserve_raw_response`` is True (Thinking-OFF), keep ``raw_response.strip()``
+    unless thought markers leaked.
     """
+    if preserve_thinking:
+        raw = str(rec.get("raw_response") or "").strip()
+        for tok in ("<eos>", "<turn|>"):
+            if raw.endswith(tok):
+                raw = raw[: -len(tok)].rstrip()
+        return raw if raw else " "
     if preserve_raw_response:
         raw = str(rec.get("raw_response") or "").strip()
         if raw and not has_thought_markers(raw):
@@ -577,6 +591,7 @@ def build_halo_datasets(
     anchor_teacher: bool = True,
     require_perfect: bool | None = None,
     preserve_raw_response: bool = False,
+    preserve_thinking: bool = False,
     only_offline_grpo: bool = False,
     reward_profile: str = "default",
     compile_ok_reward: float = STRICT_FAIL_REWARD_CEILING,
@@ -867,10 +882,15 @@ def build_halo_datasets(
                 comp_text = _select_student_completion_text(
                     rec,
                     preserve_raw_response=preserve_raw_response,
+                    preserve_thinking=preserve_thinking,
                 )
                 completions.append([{"role": "assistant", "content": comp_text}])
                 sample_reward = (
-                    compute_strict_pass_gated_reward(rec, compile_ok_reward=compile_ok_reward)
+                    compute_strict_pass_gated_reward(
+                        rec,
+                        compile_ok_reward=compile_ok_reward,
+                        require_closed_thinking=preserve_thinking,
+                    )
                     if reward_profile == "strict_pass_gated"
                     else float(rec["reward"])
                 )
@@ -1231,6 +1251,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--preserve-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Preserve raw <|channel>thought...<channel|> reasoning traces in Offline GRPO "
+            "completions (for Thinking-ON training with gemma4-text-thinking-on.jinja)."
+        ),
+    )
+    parser.add_argument(
         "--only-offline-grpo",
         action="store_true",
         help=(
@@ -1330,6 +1359,7 @@ def main(argv: list[str] | None = None) -> int:
         anchor_teacher=args.anchor_teacher,
         require_perfect=args.require_perfect,
         preserve_raw_response=args.preserve_raw_response,
+        preserve_thinking=args.preserve_thinking,
         only_offline_grpo=args.only_offline_grpo,
         reward_profile=args.reward_profile,
         compile_ok_reward=args.compile_ok_reward,
