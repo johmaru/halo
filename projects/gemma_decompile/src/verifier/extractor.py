@@ -11,6 +11,12 @@ _GEMMA4_ALT_THOUGHT_RE = re.compile(
 )
 _GENERIC_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _GENERIC_THOUGHT_RE = re.compile(r"<thought>.*?</thought>", re.DOTALL)
+_CLOSING_THOUGHT_DELIMS: tuple[str, ...] = (
+    "<channel|>",
+    "</|thought>",
+    "</thought>",
+    "</think>",
+)
 _FENCED_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
 
 _C_FENCE_LANGS: frozenset[str] = frozenset({"c", "c99", "c11", "c17", "c23", "h"})
@@ -20,12 +26,19 @@ def strip_thinking_blocks(text: str) -> tuple[str, bool]:
     """Strip Gemma 4 and generic reasoning blocks from a model response.
 
     Returns ``(visible_text, has_unclosed_thinking)``. An unclosed thinking block
-    indicates generation truncated before producing a final C answer.
+    indicates generation truncated before producing a final C answer. When a
+    closing delimiter (e.g. ``<channel|>``) appears without a matched opening
+    tag (for instance when the opening tag was prefilled or stripped by the
+    serving layer), everything up through the last closing delimiter is dropped
+    so draft code inside reasoning is never extracted.
     """
     cleaned = _GEMMA4_THOUGHT_RE.sub("", text)
     cleaned = _GEMMA4_ALT_THOUGHT_RE.sub("", cleaned)
     cleaned = _GENERIC_THINK_RE.sub("", cleaned)
     cleaned = _GENERIC_THOUGHT_RE.sub("", cleaned)
+    for delim in _CLOSING_THOUGHT_DELIMS:
+        if delim in cleaned:
+            cleaned = cleaned.rsplit(delim, 1)[1]
     if (
         "<|channel>thought" in cleaned
         or "<|thought>" in cleaned
