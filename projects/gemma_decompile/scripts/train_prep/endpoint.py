@@ -158,6 +158,7 @@ class EndpointSpec:
     max_retries: int = 3
     reasoning_effort: str | None = None
     skip_special_tokens: bool | None = None
+    enable_thinking: bool | None = None
     stream: bool = False
 
     def __post_init__(self) -> None:
@@ -180,6 +181,8 @@ class EndpointSpec:
             extra_body["reasoning_effort"] = self.reasoning_effort.strip()
         if self.skip_special_tokens is not None:
             extra_body["skip_special_tokens"] = bool(self.skip_special_tokens)
+        if self.enable_thinking is not None:
+            extra_body["chat_template_kwargs"] = {"enable_thinking": bool(self.enable_thinking)}
 
         env_name = (self.api_key_env or "").strip()
         if env_name.lower() == "gcloud":
@@ -286,6 +289,15 @@ def add_endpoint_cli_args(
         ),
     )
     parser.add_argument(
+        f"{prefix}-enable-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            f"Optional chat_template_kwargs.enable_thinking override for {role} "
+            "(pass --*-enable-thinking for Gemma-4 Thinking-ON on vLLM)."
+        ),
+    )
+    parser.add_argument(
         f"{prefix}-stream",
         action=argparse.BooleanOptionalAction,
         default=default_stream,
@@ -308,5 +320,6 @@ def endpoint_spec_from_args(args: argparse.Namespace, role: str) -> EndpointSpec
         timeout_s=getattr(args, f"{role}_timeout"),
         reasoning_effort=getattr(args, f"{role}_reasoning_effort"),
         skip_special_tokens=getattr(args, f"{role}_skip_special_tokens", None),
+        enable_thinking=getattr(args, f"{role}_enable_thinking", None),
         stream=bool(getattr(args, f"{role}_stream")),
     )

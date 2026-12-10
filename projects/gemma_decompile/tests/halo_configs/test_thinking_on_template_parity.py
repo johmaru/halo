@@ -638,6 +638,7 @@ def test_run_hf_job_thinking_on_batch_n_wiring() -> None:
     assert "--enable-prefix-caching" in script
     assert "--student-batch-n" in script
     assert "--no-student-skip-special-tokens" in script
+    assert "--student-enable-thinking" in script
     assert "Thinking-ON vLLM probe PASSED" in script
     assert "$GITHUB_TOKEN" not in script and "${GITHUB_TOKEN}" not in script
     assert "$HF_TOKEN" not in script and "${HF_TOKEN}" not in script

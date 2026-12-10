@@ -1339,12 +1339,13 @@ def build_vllm_thinking_probe_command(
             "payload = {",
             f"    'model': {model_json},",
             "    'messages': [",
-            "        {'role': 'system', 'content': 'You are a concise C11 assistant.'},",
-            "        {'role': 'user', 'content': 'Return int f(int x) { return x + 1; } inside ```c.'},",
+            "        {'role': 'system', 'content': 'You are a C compiler expert.'},",
+            "        {'role': 'user', 'content': 'What is 17 * 23?'},",
             "    ],",
             "    'temperature': 0.0,",
             "    'max_tokens': 512,",
             "    'skip_special_tokens': False,",
+            "    'chat_template_kwargs': {'enable_thinking': True},",
             "}",
             f"req = urllib.request.Request({url_json}, data=json.dumps(payload).encode('utf-8'), headers={{'Content-Type': 'application/json'}}, method='POST')",
             "with urllib.request.urlopen(req, timeout=120) as resp:",
@@ -1376,6 +1377,7 @@ def build_student_rollouts_command(
     resume: bool = True,
     batch_n: bool = False,
     skip_special_tokens: bool | None = None,
+    enable_thinking: bool | None = None,
     python_bin: str = "python3",
 ) -> list[str]:
     """Build the in-container ``scripts.train_prep.generate_rollouts --mode student`` command."""
@@ -1433,6 +1435,10 @@ def build_student_rollouts_command(
         cmd.append("--student-skip-special-tokens")
     elif skip_special_tokens is False:
         cmd.append("--no-student-skip-special-tokens")
+    if enable_thinking is True:
+        cmd.append("--student-enable-thinking")
+    elif enable_thinking is False:
+        cmd.append("--no-student-enable-thinking")
     if limit is not None:
         cmd.extend(["--limit", str(limit)])
     return cmd
@@ -1887,6 +1893,7 @@ def _build_vllm_container_script(
         resume=True,
         batch_n=batch_n,
         skip_special_tokens=effective_skip_special,
+        enable_thinking=True if is_thinking_on else None,
     )
     summary_cmd = build_rollout_summary_command(
         rollout_dir=rollout_dir,
