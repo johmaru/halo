@@ -1,0 +1,88 @@
+{
+  "folded_tensors": 258,
+  "expected_tensors": 258,
+  "num_shards": 4,
+  "total_size_bytes": 15992314836,
+  "dtype": "bfloat16",
+  "calibration_samples": 128,
+  "blocksize": 128,
+  "damp_percent": 0.01,
+  "simple_bf16_zeroed_pct": 57.14,
+  "simple_bf16_rel_frob_error": 0.5503,
+  "proxy_loss_simple": 4.463446,
+  "proxy_loss_gptq": 0.5409,
+  "proxy_loss_ratio": 0.1212,
+  "proxy_loss_reduction_pct": 87.88,
+  "fallback_layers": 0,
+  "selected_merge_mode": "simple_bf16",
+  "merge_mode_requested": "auto",
+  "seq_damp_percent": 0.05,
+  "seq_fallback_layers": 0,
+  "by_projection": {
+    "down_proj": {
+      "layers": 42,
+      "proxy_loss_ratio": 0.1919,
+      "proxy_loss_reduction_pct": 80.81
+    },
+    "gate_proj": {
+      "layers": 42,
+      "proxy_loss_ratio": 0.1826,
+      "proxy_loss_reduction_pct": 81.74
+    },
+    "k_proj": {
+      "layers": 24,
+      "proxy_loss_ratio": 0.0933,
+      "proxy_loss_reduction_pct": 90.67
+    },
+    "o_proj": {
+      "layers": 42,
+      "proxy_loss_ratio": 0.1255,
+      "proxy_loss_reduction_pct": 87.45
+    },
+    "q_proj": {
+      "layers": 42,
+      "proxy_loss_ratio": 0.1134,
+      "proxy_loss_reduction_pct": 88.66
+    },
+    "up_proj": {
+      "layers": 42,
+      "proxy_loss_ratio": 0.195,
+      "proxy_loss_reduction_pct": 80.5
+    },
+    "v_proj": {
+      "layers": 24,
+      "proxy_loss_ratio": 0.1057,
+      "proxy_loss_reduction_pct": 89.43
+    }
+  },
+  "logit_metrics_simple_bf16": {
+    "tokens_evaluated": 2048,
+    "mean_logit_l2": 68.178617,
+    "mean_sym_kl": 0.00070691,
+    "max_abs_logit_diff": 3.75,
+    "top1_agreement": 0.991699
+  },
+  "logit_metrics_gptq_bf16": {
+    "tokens_evaluated": 2048,
+    "mean_logit_l2": 75.686732,
+    "mean_sym_kl": 0.00130074,
+    "max_abs_logit_diff": 6.578125,
+    "top1_agreement": 0.990723
+  },
+  "logit_metrics_sequential_gptq_bf16": {
+    "tokens_evaluated": 2048,
+    "mean_logit_l2": 649.109175,
+    "mean_sym_kl": 0.07103834,
+    "max_abs_logit_diff": 23.625,
+    "top1_agreement": 0.928223
+  },
+  "logit_metrics_selected": {
+    "tokens_evaluated": 2048,
+    "mean_logit_l2": 68.178617,
+    "mean_sym_kl": 0.00070691,
+    "max_abs_logit_diff": 3.75,
+    "top1_agreement": 0.991699
+  },
+  "logit_l2_reduction_pct": 0.0,
+  "logit_kl_reduction_pct": 0.0
+}
