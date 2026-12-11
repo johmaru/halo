@@ -399,12 +399,12 @@ def screen_lora_arm(
 
     snap = Path(snapshot_download(base_model_id))
     index_p = snap / "model.safetensors.index.json"
+    single_sf = snap / "model.safetensors"
     if index_p.is_file():
         wmap = json.loads(index_p.read_text(encoding="utf-8"))["weight_map"]
         sf_lookup = {k: snap / v for k, v in wmap.items()}
     else:
         sf_lookup = {}
-        single_sf = snap / "model.safetensors"
 
     manifest: list[dict[str, Any]] = []
     forensics: dict[str, dict[str, Any]] = {}
