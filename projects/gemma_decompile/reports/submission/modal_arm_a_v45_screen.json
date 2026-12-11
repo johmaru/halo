@@ -1,0 +1,626 @@
+[
+  {
+    "name": "arm_a_v45_ckpt358_a100",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-358",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt358_a100",
+    "step": 358,
+    "alpha_scale": 1.0,
+    "elapsed_s": 255.62,
+    "mean_completion_tokens": 4899.6,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 77.92,
+      "rel_frob_error": 0.7692,
+      "delta_frob_norm": 1.3816,
+      "rms_delta": 2.22e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 95,
+        "perfect_clean_count": 94,
+        "zero_warning_count": 196,
+        "compile_count": 211,
+        "truncation_count": 0,
+        "pass_rate": 0.439815,
+        "perfect_clean_rate": 0.435185,
+        "zero_warning_rate": 0.907407,
+        "compile_rate": 0.976852,
+        "mean_reward": 0.805592,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 5,
+        "perfect_clean_count": 4,
+        "zero_warning_count": 11,
+        "compile_count": 21,
+        "truncation_count": 0,
+        "pass_rate": 0.208333,
+        "perfect_clean_rate": 0.166667,
+        "zero_warning_rate": 0.458333,
+        "compile_rate": 0.875,
+        "mean_reward": 0.570833,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.324074,
+        "perfect_clean_rate": 0.300926,
+        "zero_warning_rate": 0.68287,
+        "compile_rate": 0.925926,
+        "mean_reward": 0.688213,
+        "truncation_rate": 0.0
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 100,
+        "perfect_clean_count": 98,
+        "zero_warning_count": 207,
+        "compile_count": 232,
+        "truncation_count": 0,
+        "pass_rate": 0.416667,
+        "perfect_clean_rate": 0.408333,
+        "zero_warning_rate": 0.8625,
+        "compile_rate": 0.966667,
+        "mean_reward": 0.782116,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      }
+    }
+  },
+  {
+    "name": "arm_a_v45_ckpt180_a100",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-180",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt180_a100",
+    "step": 180,
+    "alpha_scale": 1.0,
+    "elapsed_s": 251.36,
+    "mean_completion_tokens": 4788.1,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 78.61,
+      "rel_frob_error": 0.7765,
+      "delta_frob_norm": 1.3329,
+      "rms_delta": 2.14e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 89,
+        "perfect_clean_count": 87,
+        "zero_warning_count": 192,
+        "compile_count": 213,
+        "truncation_count": 0,
+        "pass_rate": 0.412037,
+        "perfect_clean_rate": 0.402778,
+        "zero_warning_rate": 0.888889,
+        "compile_rate": 0.986111,
+        "mean_reward": 0.80744,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 4,
+        "perfect_clean_count": 4,
+        "zero_warning_count": 10,
+        "compile_count": 19,
+        "truncation_count": 0,
+        "pass_rate": 0.166667,
+        "perfect_clean_rate": 0.166667,
+        "zero_warning_rate": 0.416667,
+        "compile_rate": 0.791667,
+        "mean_reward": 0.514583,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.289352,
+        "perfect_clean_rate": 0.284722,
+        "zero_warning_rate": 0.652778,
+        "compile_rate": 0.888889,
+        "mean_reward": 0.661012,
+        "truncation_rate": 0.0
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 93,
+        "perfect_clean_count": 91,
+        "zero_warning_count": 202,
+        "compile_count": 232,
+        "truncation_count": 0,
+        "pass_rate": 0.3875,
+        "perfect_clean_rate": 0.379167,
+        "zero_warning_rate": 0.841667,
+        "compile_rate": 0.966667,
+        "mean_reward": 0.778155,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      }
+    }
+  },
+  {
+    "name": "arm_a_v45_ckpt270_a100",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-270",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt270_a100",
+    "step": 270,
+    "alpha_scale": 1.0,
+    "elapsed_s": 241.93,
+    "mean_completion_tokens": 4738.1,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 77.97,
+      "rel_frob_error": 0.7698,
+      "delta_frob_norm": 1.3783,
+      "rms_delta": 2.21e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 89,
+        "perfect_clean_count": 83,
+        "zero_warning_count": 190,
+        "compile_count": 215,
+        "truncation_count": 0,
+        "pass_rate": 0.412037,
+        "perfect_clean_rate": 0.384259,
+        "zero_warning_rate": 0.87963,
+        "compile_rate": 0.99537,
+        "mean_reward": 0.806224,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 2,
+        "perfect_clean_count": 2,
+        "zero_warning_count": 11,
+        "compile_count": 21,
+        "truncation_count": 0,
+        "pass_rate": 0.083333,
+        "perfect_clean_rate": 0.083333,
+        "zero_warning_rate": 0.458333,
+        "compile_rate": 0.875,
+        "mean_reward": 0.552083,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.247685,
+        "perfect_clean_rate": 0.233796,
+        "zero_warning_rate": 0.668982,
+        "compile_rate": 0.935185,
+        "mean_reward": 0.679153,
+        "truncation_rate": 0.0
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 91,
+        "perfect_clean_count": 85,
+        "zero_warning_count": 201,
+        "compile_count": 236,
+        "truncation_count": 0,
+        "pass_rate": 0.379167,
+        "perfect_clean_rate": 0.354167,
+        "zero_warning_rate": 0.8375,
+        "compile_rate": 0.983333,
+        "mean_reward": 0.78081,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      }
+    }
+  },
+  {
+    "name": "arm_a_v45_ckpt90_a100",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-90",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt90_a100",
+    "step": 90,
+    "alpha_scale": 1.0,
+    "elapsed_s": 360.89,
+    "mean_completion_tokens": 5091.6,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 82.63,
+      "rel_frob_error": 0.8185,
+      "delta_frob_norm": 1.056,
+      "rms_delta": 1.69e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 87,
+        "perfect_clean_count": 84,
+        "zero_warning_count": 187,
+        "compile_count": 209,
+        "truncation_count": 1,
+        "pass_rate": 0.402778,
+        "perfect_clean_rate": 0.388889,
+        "zero_warning_rate": 0.865741,
+        "compile_rate": 0.967593,
+        "mean_reward": 0.783803,
+        "truncation_rate": 0.00463,
+        "format_error_rate": 0.00463,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 2,
+        "perfect_clean_count": 1,
+        "zero_warning_count": 7,
+        "compile_count": 19,
+        "truncation_count": 0,
+        "pass_rate": 0.083333,
+        "perfect_clean_rate": 0.041667,
+        "zero_warning_rate": 0.291667,
+        "compile_rate": 0.791667,
+        "mean_reward": 0.508333,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.243056,
+        "perfect_clean_rate": 0.215278,
+        "zero_warning_rate": 0.578704,
+        "compile_rate": 0.87963,
+        "mean_reward": 0.646068,
+        "truncation_rate": 0.002315
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 89,
+        "perfect_clean_count": 85,
+        "zero_warning_count": 194,
+        "compile_count": 228,
+        "truncation_count": 1,
+        "pass_rate": 0.370833,
+        "perfect_clean_rate": 0.354167,
+        "zero_warning_rate": 0.808333,
+        "compile_rate": 0.95,
+        "mean_reward": 0.756256,
+        "truncation_rate": 0.004167,
+        "format_error_rate": 0.004167,
+        "api_errors": 0
+      }
+    }
+  },
+  {
+    "name": "arm_a_v45_ckpt90_a080",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-90",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt90_a080",
+    "step": 90,
+    "alpha_scale": 0.8,
+    "elapsed_s": 261.42,
+    "mean_completion_tokens": 4951.3,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 85.9,
+      "rel_frob_error": 0.853,
+      "delta_frob_norm": 0.8448,
+      "rms_delta": 1.35e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 91,
+        "perfect_clean_count": 87,
+        "zero_warning_count": 188,
+        "compile_count": 213,
+        "truncation_count": 0,
+        "pass_rate": 0.421296,
+        "perfect_clean_rate": 0.402778,
+        "zero_warning_rate": 0.87037,
+        "compile_rate": 0.986111,
+        "mean_reward": 0.817371,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 1,
+        "perfect_clean_count": 1,
+        "zero_warning_count": 7,
+        "compile_count": 18,
+        "truncation_count": 0,
+        "pass_rate": 0.041667,
+        "perfect_clean_rate": 0.041667,
+        "zero_warning_rate": 0.291667,
+        "compile_rate": 0.75,
+        "mean_reward": 0.439583,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.231482,
+        "perfect_clean_rate": 0.222223,
+        "zero_warning_rate": 0.581018,
+        "compile_rate": 0.868055,
+        "mean_reward": 0.628477,
+        "truncation_rate": 0.0
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 92,
+        "perfect_clean_count": 88,
+        "zero_warning_count": 195,
+        "compile_count": 231,
+        "truncation_count": 0,
+        "pass_rate": 0.383333,
+        "perfect_clean_rate": 0.366667,
+        "zero_warning_rate": 0.8125,
+        "compile_rate": 0.9625,
+        "mean_reward": 0.779592,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      }
+    }
+  },
+  {
+    "name": "arm_a_v45_ckpt270_a080",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-270",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt270_a080",
+    "step": 270,
+    "alpha_scale": 0.8,
+    "elapsed_s": 262.11,
+    "mean_completion_tokens": 4771.1,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 81.97,
+      "rel_frob_error": 0.8119,
+      "delta_frob_norm": 1.1027,
+      "rms_delta": 1.77e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 86,
+        "perfect_clean_count": 86,
+        "zero_warning_count": 185,
+        "compile_count": 211,
+        "truncation_count": 0,
+        "pass_rate": 0.398148,
+        "perfect_clean_rate": 0.398148,
+        "zero_warning_rate": 0.856481,
+        "compile_rate": 0.976852,
+        "mean_reward": 0.785413,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 1,
+        "perfect_clean_count": 0,
+        "zero_warning_count": 9,
+        "compile_count": 16,
+        "truncation_count": 0,
+        "pass_rate": 0.041667,
+        "perfect_clean_rate": 0.0,
+        "zero_warning_rate": 0.375,
+        "compile_rate": 0.666667,
+        "mean_reward": 0.39375,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.219908,
+        "perfect_clean_rate": 0.199074,
+        "zero_warning_rate": 0.615741,
+        "compile_rate": 0.821759,
+        "mean_reward": 0.589581,
+        "truncation_rate": 0.0
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 87,
+        "perfect_clean_count": 86,
+        "zero_warning_count": 194,
+        "compile_count": 227,
+        "truncation_count": 0,
+        "pass_rate": 0.3625,
+        "perfect_clean_rate": 0.358333,
+        "zero_warning_rate": 0.808333,
+        "compile_rate": 0.945833,
+        "mean_reward": 0.746247,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      }
+    }
+  },
+  {
+    "name": "arm_a_v45_ckpt358_a080",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-358",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt358_a080",
+    "step": 358,
+    "alpha_scale": 0.8,
+    "elapsed_s": 256.26,
+    "mean_completion_tokens": 4733.5,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 81.93,
+      "rel_frob_error": 0.8114,
+      "delta_frob_norm": 1.1053,
+      "rms_delta": 1.77e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 76,
+        "perfect_clean_count": 76,
+        "zero_warning_count": 189,
+        "compile_count": 208,
+        "truncation_count": 0,
+        "pass_rate": 0.351852,
+        "perfect_clean_rate": 0.351852,
+        "zero_warning_rate": 0.875,
+        "compile_rate": 0.962963,
+        "mean_reward": 0.751964,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 2,
+        "perfect_clean_count": 2,
+        "zero_warning_count": 12,
+        "compile_count": 22,
+        "truncation_count": 0,
+        "pass_rate": 0.083333,
+        "perfect_clean_rate": 0.083333,
+        "zero_warning_rate": 0.5,
+        "compile_rate": 0.916667,
+        "mean_reward": 0.6,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.217592,
+        "perfect_clean_rate": 0.217592,
+        "zero_warning_rate": 0.6875,
+        "compile_rate": 0.939815,
+        "mean_reward": 0.675982,
+        "truncation_rate": 0.0
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 78,
+        "perfect_clean_count": 78,
+        "zero_warning_count": 201,
+        "compile_count": 230,
+        "truncation_count": 0,
+        "pass_rate": 0.325,
+        "perfect_clean_rate": 0.325,
+        "zero_warning_rate": 0.8375,
+        "compile_rate": 0.958333,
+        "mean_reward": 0.736768,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      }
+    }
+  },
+  {
+    "name": "arm_a_v45_ckpt180_a080",
+    "src_dir": "/mnt/halo/checkpoints/offline-grpo-v45-curated-e4b-lora/checkpoint-180",
+    "adapter_dir": "/tmp/scaled_adapters/arm_a_v45_ckpt180_a080",
+    "step": 180,
+    "alpha_scale": 0.8,
+    "elapsed_s": 251.94,
+    "mean_completion_tokens": 4790.0,
+    "bf16_forensics": {
+      "exact_zeroed_pct": 82.52,
+      "rel_frob_error": 0.8176,
+      "delta_frob_norm": 1.0663,
+      "rms_delta": 1.71e-05
+    },
+    "metrics": {
+      "standard": {
+        "total": 216,
+        "pass_count": 83,
+        "perfect_clean_count": 82,
+        "zero_warning_count": 192,
+        "compile_count": 214,
+        "truncation_count": 0,
+        "pass_rate": 0.384259,
+        "perfect_clean_rate": 0.37963,
+        "zero_warning_rate": 0.888889,
+        "compile_rate": 0.990741,
+        "mean_reward": 0.798978,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "hard": {
+        "total": 24,
+        "pass_count": 1,
+        "perfect_clean_count": 1,
+        "zero_warning_count": 7,
+        "compile_count": 18,
+        "truncation_count": 0,
+        "pass_rate": 0.041667,
+        "perfect_clean_rate": 0.041667,
+        "zero_warning_rate": 0.291667,
+        "compile_rate": 0.75,
+        "mean_reward": 0.48125,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      },
+      "macro_suite": {
+        "total": 240,
+        "weights": {
+          "standard": 0.5,
+          "hard": 0.5
+        },
+        "pass_rate": 0.212963,
+        "perfect_clean_rate": 0.210649,
+        "zero_warning_rate": 0.590278,
+        "compile_rate": 0.87037,
+        "mean_reward": 0.640114,
+        "truncation_rate": 0.0
+      },
+      "combined_micro": {
+        "total": 240,
+        "pass_count": 84,
+        "perfect_clean_count": 83,
+        "zero_warning_count": 199,
+        "compile_count": 232,
+        "truncation_count": 0,
+        "pass_rate": 0.35,
+        "perfect_clean_rate": 0.345833,
+        "zero_warning_rate": 0.829167,
+        "compile_rate": 0.966667,
+        "mean_reward": 0.767205,
+        "truncation_rate": 0.0,
+        "format_error_rate": 0.0,
+        "api_errors": 0
+      }
+    }
+  }
+]

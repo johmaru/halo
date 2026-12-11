@@ -1,0 +1,94 @@
+{
+  "function": "parallel_gptq_merge_modal",
+  "label": "merge_arm_b_v46_ckpt85_a100",
+  "gpu": "H200",
+  "base_model_id": "johmaru/revenant-e4b-thinking",
+  "adapter_vol_path": "/mnt/halo/checkpoints/offline-grpo-v46-round2-e4b-lora/checkpoint-85",
+  "alpha_scale": 1.0,
+  "merged_vol_path": "/mnt/halo/merged/arm_b_v46_gptq_bf16",
+  "report": {
+    "folded_tensors": 258,
+    "expected_tensors": 258,
+    "num_shards": 4,
+    "total_size_bytes": 15992314836,
+    "dtype": "bfloat16",
+    "calibration_samples": 64,
+    "blocksize": 128,
+    "damp_percent": 0.01,
+    "simple_bf16_zeroed_pct": 86.85,
+    "simple_bf16_rel_frob_error": 0.8636,
+    "proxy_loss_simple": 1.968521,
+    "proxy_loss_gptq": 0.184852,
+    "proxy_loss_ratio": 0.0939,
+    "proxy_loss_reduction_pct": 90.61,
+    "fallback_layers": 0,
+    "selected_merge_mode": "parallel_gptq_bf16",
+    "merge_mode_requested": "parallel",
+    "seq_damp_percent": 0.05,
+    "seq_fallback_layers": 0,
+    "by_projection": {
+      "down_proj": {
+        "layers": 42,
+        "proxy_loss_ratio": 0.331,
+        "proxy_loss_reduction_pct": 66.9
+      },
+      "gate_proj": {
+        "layers": 42,
+        "proxy_loss_ratio": 0.1709,
+        "proxy_loss_reduction_pct": 82.91
+      },
+      "k_proj": {
+        "layers": 24,
+        "proxy_loss_ratio": 0.1178,
+        "proxy_loss_reduction_pct": 88.22
+      },
+      "o_proj": {
+        "layers": 42,
+        "proxy_loss_ratio": 0.0732,
+        "proxy_loss_reduction_pct": 92.68
+      },
+      "q_proj": {
+        "layers": 42,
+        "proxy_loss_ratio": 0.082,
+        "proxy_loss_reduction_pct": 91.8
+      },
+      "up_proj": {
+        "layers": 42,
+        "proxy_loss_ratio": 0.2125,
+        "proxy_loss_reduction_pct": 78.75
+      },
+      "v_proj": {
+        "layers": 24,
+        "proxy_loss_ratio": 0.1025,
+        "proxy_loss_reduction_pct": 89.75
+      }
+    },
+    "logit_metrics_simple_bf16": {
+      "tokens_evaluated": 2048,
+      "mean_logit_l2": 102.916092,
+      "mean_sym_kl": 0.00371703,
+      "max_abs_logit_diff": 11.71875,
+      "top1_agreement": 0.991211
+    },
+    "logit_metrics_gptq_bf16": {
+      "tokens_evaluated": 2048,
+      "mean_logit_l2": 119.948686,
+      "mean_sym_kl": 0.00529989,
+      "max_abs_logit_diff": 11.5,
+      "top1_agreement": 0.989258
+    },
+    "logit_metrics_sequential_gptq_bf16": null,
+    "logit_metrics_selected": {
+      "tokens_evaluated": 2048,
+      "mean_logit_l2": 119.948686,
+      "mean_sym_kl": 0.00529989,
+      "max_abs_logit_diff": 11.5,
+      "top1_agreement": 0.989258
+    },
+    "logit_l2_reduction_pct": -16.55,
+    "logit_kl_reduction_pct": -42.58
+  },
+  "elapsed_s": 338.97,
+  "started_utc": "2026-12-11T19:58:03.785514+00:00",
+  "finished_utc": "2026-12-11T20:03:42.758272+00:00"
+}
