@@ -314,9 +314,14 @@ def build_calibration_texts(
     import random  # noqa: PLC0415
 
     import jinja2  # noqa: PLC0415
-    from datasets import load_dataset  # noqa: PLC0415
+    from datasets import load_dataset, load_from_disk  # noqa: PLC0415
 
-    ds = load_dataset(dataset_repo, dataset_config, split="train")
+    repo_path = Path(dataset_repo)
+    if repo_path.is_dir():
+        loaded = load_from_disk(str(repo_path))
+        ds = loaded["train"] if hasattr(loaded, "keys") and "train" in loaded else loaded
+    else:
+        ds = load_dataset(dataset_repo, dataset_config, split="train")
     env = jinja2.Environment(autoescape=False, keep_trailing_newline=True)
     env.globals["raise_exception"] = lambda msg: (_ for _ in ()).throw(ValueError(msg))
     tmpl = env.from_string(chat_template_path.read_text(encoding="utf-8"))

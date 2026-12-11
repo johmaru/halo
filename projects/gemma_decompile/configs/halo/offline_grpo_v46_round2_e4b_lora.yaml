@@ -1,0 +1,69 @@
+# Verified Hybrid Decompilation — Arm B Offline GRPO v4.6-round2 (Revenant v4 -> Round-2 On-Policy)
+# Pure on-policy Round-2 Offline GRPO starting from Phase 1 Champion johmaru/revenant-e4b-thinking
+# over fresh K=6 (temp=0.8, top_p=0.95, max_tokens=10240) rollouts across env_grpo (921 tasks)
+# with strict sign-guaranteed rewards {1.00, 0.95, 0.15, 0.00} + K=1 Clean KL anchors.
+
+# --- Model & Chat Template (starts from Phase 1 Parallel GPTQ BF16 Champion) ---
+model_name_or_path: johmaru/revenant-e4b-thinking
+chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-on.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+# --- Dataset (Modal Volume v2 local DatasetDict; bypasses HF Private storage quota) ---
+dataset: /mnt/halo/datasets/offline_grpo_v46_round2_dataset
+
+# --- Offline GRPO Hyperparameters (conservative Round-2 lr=7.5e-6, kl_beta=0.05) ---
+use_chunked_grpo_logprobs: true
+loss_type: grpo
+advantage_method: z_norm
+best_completion_emphasis: 0.0
+kl_beta: 0.05
+initial_min_log_prob: -0.5
+min_log_prob: -1.8
+drop_degenerate_groups: false
+
+# --- Sequence Lengths ---
+max_prompt_length: 14336
+max_completion_length: 10240
+
+# --- PEFT ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training (1.0 epoch, 4 evenly-spaced checkpoints overridden at launch) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+learning_rate: 7.5e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/offline-grpo-v46-round2-e4b-lora
+save_steps: 80
+eval_strategy: steps
+eval_steps: 80
+save_total_limit: 5
+save_only_model: true
+
+# --- Logging & Data ---
+logging_steps: 1
+logging_first_step: true
+report_to: "none"
+generate_eval_examples: false
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

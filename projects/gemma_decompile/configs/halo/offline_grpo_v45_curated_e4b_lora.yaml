@@ -1,0 +1,69 @@
+# Verified Hybrid Decompilation — Arm A Offline GRPO v4.5-curated (Gemma-4 E4B-it, Thinking ON)
+# Trusted-region v4 hyperparameters (lora_r=64, lora_alpha=128, lr=1.0e-5, kl_beta=0.05)
+# over Gate 1 K=6 + high-confidence curated Step 2A K=16 tasks (pass>=2/16 & clean <=6000 tok)
+# with gentle group-relative concise-thinking rewards {1.00, 0.98, 0.93, 0.15, 0.00}.
+
+# --- Model & Chat Template ---
+model_name_or_path: google/gemma-4-E4B-it
+chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-on.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+# --- Dataset (Modal Volume v2 local DatasetDict; bypasses HF Private storage quota) ---
+dataset: /mnt/halo/datasets/offline_grpo_v45_curated_dataset
+
+# --- Offline GRPO Hyperparameters (proven v4 trusted region) ---
+use_chunked_grpo_logprobs: true
+loss_type: grpo
+advantage_method: z_norm
+best_completion_emphasis: 0.0
+kl_beta: 0.05
+initial_min_log_prob: -0.5
+min_log_prob: -1.8
+drop_degenerate_groups: false
+
+# --- Sequence Lengths ---
+max_prompt_length: 14336
+max_completion_length: 10240
+
+# --- PEFT ---
+use_peft: true
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training (1.0 epoch, 4 evenly-spaced checkpoints overridden at launch) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+learning_rate: 1.0e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 8
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/offline-grpo-v45-curated-e4b-lora
+save_steps: 90
+eval_strategy: steps
+eval_steps: 90
+save_total_limit: 5
+save_only_model: true
+
+# --- Logging & Data ---
+logging_steps: 1
+logging_first_step: true
+report_to: "none"
+generate_eval_examples: false
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
