@@ -37,7 +37,12 @@ HALO_VLLM_IMAGE_URI = "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
 MOUNT_DIR = "/mnt/halo"
 DEFAULT_TIMEOUT_S = 14400
 
-_PROJECT_LOCAL_DIR = Path(__file__).resolve().parents[2]
+_RESOLVED_FILE = Path(__file__).resolve()
+_PROJECT_LOCAL_DIR = (
+    _RESOLVED_FILE.parents[2]
+    if len(_RESOLVED_FILE.parents) > 2
+    else Path("/workspace/projects/gemma_decompile")
+)
 _IGNORE_PATTERNS = [
     ".git",
     "__pycache__",
@@ -53,9 +58,9 @@ hf_secret = modal.Secret.from_name(SECRET_NAME)
 train_image = (
     modal.Image.from_registry(HALO_TRAIN_IMAGE_URI)
     .entrypoint([])
+    .run_commands("python3 -m pip install -q grpclib")
     .env(
         {
-            "PYTHONPATH": "/workspace/projects/gemma_decompile/scripts/train/halo_compat:/workspace",
             "CUDA_DEVICE_MAX_CONNECTIONS": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "HF_HOME": "/tmp/hf",
@@ -66,12 +71,13 @@ train_image = (
             "HALO_IN_CONTAINER": "1",
         }
     )
-    .add_local_dir(
+)
+if _PROJECT_LOCAL_DIR.is_dir():
+    train_image = train_image.add_local_dir(
         str(_PROJECT_LOCAL_DIR),
         remote_path="/workspace/projects/gemma_decompile",
         ignore=_IGNORE_PATTERNS,
     )
-)
 
 vllm_image = (
     modal.Image.from_registry(HALO_VLLM_IMAGE_URI)
@@ -81,7 +87,7 @@ vllm_image = (
         "&& DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "
         "clang libc6-dev curl "
         "&& rm -rf /var/lib/apt/lists/*",
-        "python3 -m pip install -q 'datasets>=3.0' pyarrow",
+        "python3 -m pip install -q 'datasets>=3.0' pyarrow grpclib",
         "ln -sf $(command -v python3) /usr/bin/python "
         "&& ln -sf $(command -v python3) /usr/local/bin/python "
         "&& python --version",
@@ -94,12 +100,13 @@ vllm_image = (
             "TMPDIR": "/tmp",
         }
     )
-    .add_local_dir(
+)
+if _PROJECT_LOCAL_DIR.is_dir():
+    vllm_image = vllm_image.add_local_dir(
         str(_PROJECT_LOCAL_DIR),
         remote_path="/workspace/projects/gemma_decompile",
         ignore=_IGNORE_PATTERNS,
     )
-)
 
 
 def _record_modal_telemetry(entry: dict[str, Any]) -> None:
@@ -149,7 +156,11 @@ def train_offline_grpo(
         "--overwrite_output_dir=true",
     ]
     print(f"[modal train] Running: {' '.join(cmd)}", flush=True)  # noqa: T201
-    proc = subprocess.run(cmd, check=False)
+    train_env = {
+        **os.environ,
+        "PYTHONPATH": "/workspace/projects/gemma_decompile/scripts/train/halo_compat:/workspace",
+    }
+    proc = subprocess.run(cmd, env=train_env, check=False)
     elapsed_s = round(time.monotonic() - t0, 2)
 
     ckpts: list[str] = []
