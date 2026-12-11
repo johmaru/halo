@@ -72,7 +72,7 @@ DEFAULT_THINKING_ON_TEMPLATE = (
     _PROJECT_ROOT / "configs" / "halo" / "templates" / "gemma4-text-thinking-on.jinja"
 )
 DEFAULT_THINKING_OFF_MAX_MODEL_LEN = 24576
-DEFAULT_THINKING_ON_MAX_MODEL_LEN = 32768
+DEFAULT_THINKING_ON_MAX_MODEL_LEN = 24576
 DEFAULT_THINKING_OFF_MAX_TOKENS = 8192
 DEFAULT_THINKING_ON_MAX_TOKENS = 16384
 DEFAULT_OUTPUT_DIR = Path("/tmp/halo_decompile_eval")
@@ -372,6 +372,31 @@ def _run_vllm_thinking_probe(port: int, model_name: str) -> None:
         )
 
 
+def _build_prompt_token_counter(
+    model_id: str,
+    chat_template: Path,
+    *,
+    thinking_on: bool,
+) -> Any:
+    """Build an exact tokenizer-backed prompt token counter (falling back to conservative chars/2)."""
+    try:
+        from transformers import AutoTokenizer  # noqa: PLC0415
+
+        tok = AutoTokenizer.from_pretrained(model_id)
+        tok.chat_template = chat_template.read_text(encoding="utf-8")
+
+        def _count(messages: list[dict[str, str]]) -> int:
+            kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+            if thinking_on:
+                kwargs["enable_thinking"] = True
+            rendered = tok.apply_chat_template(messages, **kwargs)
+            return len(tok(rendered, add_special_tokens=False)["input_ids"])
+
+        return _count
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _evaluate_model_vllm(
     *,
     model_id: str,
@@ -420,6 +445,9 @@ def _evaluate_model_vllm(
         if thinking_on:
             _run_vllm_thinking_probe(port, tag)
         verifier_cfg = VerifierConfig(compiler=compiler)
+        prompt_counter = _build_prompt_token_counter(
+            model_id, chat_template, thinking_on=thinking_on
+        )
         std_rows = load_eval_dataset(f"{eval_dataset}:standard", limit=limit)
         hrd_rows = load_eval_dataset(f"{eval_dataset}:hard", limit=limit)
 
@@ -440,6 +468,9 @@ def _evaluate_model_vllm(
                 max_tokens=max_tokens,
                 timeout_s=600.0 if thinking_on else 300.0,
                 extra_body=extra_body,
+                max_model_len=max_model_len,
+                prompt_token_margin=64,
+                prompt_token_counter=prompt_counter,
             )
             t0 = time.monotonic()
             std_pred_path = seed_dir / "standard_predictions.jsonl"
@@ -515,7 +546,12 @@ def _evaluate_model_hf(
 ) -> list[dict[str, Any]]:
     """Zero-install fallback backend using ``transformers`` preinstalled in the public Halo image."""
     import torch  # noqa: PLC0415
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
+    from transformers import (  # noqa: PLC0415
+        AutoConfig,
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+        AutoTokenizer,
+    )
 
     # Apply Halo 1.3.0 Gemma4AudioModel eager sub-config compatibility shim if available.
     compat_dir = str(_PROJECT_ROOT / "scripts" / "train" / "halo_compat")
@@ -530,12 +566,38 @@ def _evaluate_model_hf(
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(
-        model_id,
-        torch_dtype=torch.bfloat16,
-        device_map="auto",
-        attn_implementation="sdpa",
+    cfg = AutoConfig.from_pretrained(model_id)
+    sub_configs = getattr(cfg, "sub_configs", None) or ()
+    is_multimodal = bool(sub_configs) and (
+        getattr(cfg, "vision_config", None) is not None
+        or getattr(cfg, "audio_config", None) is not None
     )
+    model_cls: Any = AutoModelForImageTextToText if is_multimodal else AutoModelForCausalLM
+    if sub_configs and getattr(cfg, "audio_config", None) is not None:
+        attn_impl: Any = {
+            "": "sdpa",
+            **{
+                name: (None if name == "audio_config" else "sdpa")
+                for name in sub_configs
+                if getattr(cfg, name, None) is not None
+            },
+        }
+    else:
+        attn_impl = "sdpa"
+    try:
+        model = model_cls.from_pretrained(
+            model_id,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            attn_implementation=attn_impl,
+        )
+    except ValueError:
+        model = model_cls.from_pretrained(
+            model_id,
+            torch_dtype=torch.bfloat16,
+            device_map="auto",
+            attn_implementation="eager",
+        )
     model.eval()
     verifier = CVerifier(VerifierConfig(compiler=compiler))
     std_rows = load_eval_dataset(f"{eval_dataset}:standard", limit=limit)
@@ -773,7 +835,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-model-len",
         type=int,
         default=None,
-        help="Context length cap (default: 32768 under --thinking-on, else 24576).",
+        help="Context length cap (default: 24576 with per-request dynamic max_tokens clamping).",
     )
     parser.add_argument(
         "--max-tokens",

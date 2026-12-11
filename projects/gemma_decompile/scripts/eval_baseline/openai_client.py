@@ -26,6 +26,13 @@ class OpenAIChatConfig:
     max_retries: int = 3
     extra_body: dict[str, Any] | None = None
     stream: bool = False
+    max_model_len: int | None = None
+    prompt_token_margin: int = 64
+    prompt_token_counter: Callable[[list[dict[str, str]]], int] | None = field(
+        default=None,
+        compare=False,
+        repr=False,
+    )
     api_key_provider: Callable[[], str] | None = field(
         default=None,
         compare=False,
@@ -172,12 +179,13 @@ def call_chat_completion_n(
     if config.stream:
         raise ValueError("call_chat_completion_n does not support stream=True when n > 1")
 
+    effective_max_tokens = resolve_effective_max_tokens(messages, config)
     url = resolve_chat_completions_url(config.base_url)
     payload: dict[str, Any] = {
         "model": config.model,
         "messages": messages,
         "temperature": config.temperature,
-        "max_tokens": config.max_tokens,
+        "max_tokens": effective_max_tokens,
         "n": n,
     }
     if config.extra_body:
@@ -264,17 +272,36 @@ def call_chat_completion_n(
     raise RuntimeError(f"Exhausted retries for {url}: {last_exc}")
 
 
+def resolve_effective_max_tokens(
+    messages: list[dict[str, str]],
+    config: OpenAIChatConfig,
+) -> int:
+    """Clamp per-request ``max_tokens`` when ``config.max_model_len`` is set."""
+    if config.max_model_len is None:
+        return config.max_tokens
+    if config.prompt_token_counter is not None:
+        prompt_toks = int(config.prompt_token_counter(messages))
+    else:
+        total_chars = sum(len(str(m.get("content") or "")) for m in messages)
+        prompt_toks = max(1, (total_chars + 1) // 2 + 128)
+    available = config.max_model_len - max(0, prompt_toks) - max(0, config.prompt_token_margin)
+    if available <= 0:
+        return min(config.max_tokens, 256)
+    return min(config.max_tokens, max(min(config.max_tokens, 256), available))
+
+
 def call_chat_completion(
     messages: list[dict[str, str]],
     config: OpenAIChatConfig,
 ) -> ChatCompletionOutput:
     """Send a chat completion request with streaming and exponential backoff support."""
     url = resolve_chat_completions_url(config.base_url)
+    effective_max_tokens = resolve_effective_max_tokens(messages, config)
     payload: dict[str, Any] = {
         "model": config.model,
         "messages": messages,
         "temperature": config.temperature,
-        "max_tokens": config.max_tokens,
+        "max_tokens": effective_max_tokens,
     }
     if config.extra_body:
         payload.update(config.extra_body)
