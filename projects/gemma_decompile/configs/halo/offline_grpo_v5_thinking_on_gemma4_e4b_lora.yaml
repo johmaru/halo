@@ -1,0 +1,73 @@
+# Verified Hybrid Decompilation — Offline GRPO v5 LoRA (Gemma-4 E4B-it, Dense, Thinking ON)
+# Phase 2 upgrade over v4:
+#   1. Expanded on-policy Thinking-ON pool: Gate 1 K=6 + Step 2A K=16 deep-mined hard tasks (balanced K=6)
+#   2. Group-relative concise-thinking rewards {1.00, 0.96, 0.90, 0.15, 0.00} (0 sign violations)
+#      + K=1 median 0-warning KL anchors for all_pass tasks
+#   3. BF16-ULP-resilient LoRA concentration: lora_r=32, lora_alpha=128 (alpha/r=4.0), lr=1.8e-5, kl_beta=0.025
+#   4. 1.05 epochs with 3 saved checkpoints (~0.65 / ~0.85 / 1.05 epoch) for seed=42 screening
+# Launch: halo launch grpo/offline projects/gemma_decompile/configs/halo/offline_grpo_v5_thinking_on_gemma4_e4b_lora.yaml
+
+# --- Model & Chat Template ---
+model_name_or_path: google/gemma-4-E4B-it
+chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-on.jinja
+force_chat_template: true
+attn_implementation: sdpa
+
+# --- Dataset (isolated PRIVATE experiment repo; frozen Public johmaru/gemma-decompile-halo untouched) ---
+dataset: johmaru/gemma-decompile-halo-v3-exp:offline_grpo_thinking_on_v5
+
+# --- Offline GRPO v5 Hyperparameters ---
+use_chunked_grpo_logprobs: true
+loss_type: grpo
+advantage_method: z_norm
+best_completion_emphasis: 0.0
+kl_beta: 0.025
+initial_min_log_prob: -0.5
+min_log_prob: -1.8
+drop_degenerate_groups: false
+
+# --- Sequence Lengths ---
+max_prompt_length: 14336
+max_completion_length: 10240
+
+# --- PEFT (Concentrated rank r=32, alpha=128 -> alpha/r=4.0 to surpass BF16 half-ULP cleanly) ---
+use_peft: true
+lora_r: 32
+lora_alpha: 128
+lora_dropout: 0.0
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+
+# --- Training (save_steps overridden at launch to hit ~0.65 / ~0.85 / 1.05 epoch checkpoints) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.05
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+learning_rate: 1.8e-05
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Checkpointing & Evaluation ---
+output_dir: checkpoints/offline-grpo-v5-thinking-on-gemma4-e4b-lora
+save_steps: 120
+eval_strategy: steps
+eval_steps: 120
+save_total_limit: 5
+save_only_model: true
+
+# --- Logging & Data ---
+logging_steps: 1
+logging_first_step: true
+report_to: "none"
+generate_eval_examples: false
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

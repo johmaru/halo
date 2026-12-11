@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import json
 import math
+import re
 import shutil
 import sys
 from collections import defaultdict
@@ -144,6 +145,96 @@ def gptq_round_weight_bf16(
     }
 
 
+def gptq_round_weight_bf16_cross_cov(
+    w_star_fp32: Any,
+    h_quant_fp32: Any,
+    c_cross_fp32: Any,
+    *,
+    blocksize: int = 128,
+    damp_percent: float = 0.05,
+) -> tuple[Any, dict[str, float]]:
+    """Sequential cross-covariance GPTQ BF16 rounding minimizing ``||W X_hat - W* X*||_F^2``.
+
+    Solves the ridge-regularized upstream-drift-compensated target
+    ``W_opt = W* (C + lambda I) (H + lambda I)^{-1}`` where ``H = (1/N) X_hat^T X_hat``
+    and ``C = (1/N) (X*)^T X_hat``, then applies GPTQ block-Cholesky error diffusion onto
+    the BF16 grid under ``H + lambda I``.
+    """
+    import torch  # noqa: PLC0415
+
+    w_star = w_star_fp32.to(torch.float32)
+    w_simple_bf16 = w_star.to(torch.bfloat16)
+    d_in = int(w_star.shape[1])
+
+    h = h_quant_fp32.to(dtype=torch.float32, device=w_star.device).clone()
+    c = c_cross_fp32.to(dtype=torch.float32, device=w_star.device).clone()
+    diag = torch.diag(h)
+    dead = diag <= 0
+    if bool(dead.all()):
+        return gptq_round_weight_bf16(
+            w_star, h, blocksize=blocksize, damp_percent=damp_percent
+        )
+    if bool(dead.any()):
+        h[dead, dead] = 1.0
+        c[dead, dead] = 1.0
+
+    mean_diag = float(torch.mean(torch.diag(h)).clamp_min(1e-8).item())
+    diag_idx = torch.arange(d_in, device=h.device)
+    lam = max(1e-6, float(damp_percent)) * mean_diag
+
+    w_opt = None
+    cur_lam = lam
+    for _ in range(6):
+        h_damped = h.clone()
+        h_damped[diag_idx, diag_idx] += cur_lam
+        c_damped = c.clone()
+        c_damped[diag_idx, diag_idx] += cur_lam
+        try:
+            l_try = torch.linalg.cholesky(h_damped)
+            # Solve (H + lam I) X^T = (C + lam I)^T (W*)^T => W_opt = W* (C + lam I) (H + lam I)^{-1}
+            rhs = (w_star @ c_damped).T
+            w_opt_t = torch.cholesky_solve(rhs, l_try)
+            if torch.isfinite(w_opt_t).all():
+                w_opt = w_opt_t.T.contiguous()
+                break
+        except RuntimeError:
+            pass
+        cur_lam *= 2.0
+
+    if w_opt is None:
+        return w_simple_bf16, {
+            "simple_proxy_loss": 0.0,
+            "gptq_proxy_loss": 0.0,
+            "proxy_loss_ratio": 1.0,
+            "fallback_to_simple": 1.0,
+        }
+
+    # Apply GPTQ BF16 error diffusion to the drift-compensated target W_opt under H.
+    w_gptq, stats = gptq_round_weight_bf16(
+        w_opt,
+        h,
+        blocksize=blocksize,
+        damp_percent=max(float(damp_percent), cur_lam / max(1e-8, mean_diag)),
+    )
+    # Also evaluate exact cross-covariance quadratic objective delta (W_gptq vs W_simple)
+    # J(W) = tr(W H W^T) - 2 tr(W C^T (W*)^T) + const
+    def _quad(w_bf16: Any) -> float:
+        wf = w_bf16.to(torch.float32)
+        t1 = float(((wf @ h) * wf).sum().item())
+        t2 = float(((wf @ c.T) * w_star).sum().item())
+        return t1 - 2.0 * t2
+
+    q_simple = _quad(w_simple_bf16)
+    q_gptq = _quad(w_gptq)
+    if not math.isfinite(q_gptq) or q_gptq > q_simple + 1e-6:
+        return w_simple_bf16, {
+            **stats,
+            "cross_cov_fallback": 1.0,
+            "fallback_to_simple": 1.0,
+        }
+    return w_gptq, {**stats, "cross_cov_fallback": 0.0}
+
+
 def resolve_module_name_map(
     model: Any,
     base_weight_keys: Sequence[str],
@@ -260,8 +351,11 @@ def merge_lora_gptq_bf16_to_checkpoint(
     weight_scale: float = 1.0,
     blocksize: int = 128,
     damp_percent: float = 0.01,
+    seq_damp_percent: float = 0.05,
     max_calib_tokens: int = 4096,
+    seq_calib_tokens: int = 1024,
     logit_eval_samples: int = 16,
+    merge_mode: str = "auto",
     max_shard_bytes: int = 4_500_000_000,
 ) -> dict[str, Any]:
     """Run activation-aware GPTQ error-diffusion BF16 merge and export standard HF checkpoint."""
@@ -430,6 +524,7 @@ def merge_lora_gptq_bf16_to_checkpoint(
 
     # Pass 1: Evaluate simple BF16 merged logits & sub-ULP stats
     base_weights_backup: dict[str, torch.Tensor] = {}
+    simple_weights_cpu: dict[str, torch.Tensor] = {}
     simple_zeroed_total = 0
     total_elems = 0
     simple_err_sq = 0.0
@@ -454,14 +549,17 @@ def merge_lora_gptq_bf16_to_checkpoint(
 
         simple_zeroed_total += int((w_simple == w_base).sum().item())
         total_elems += int(w_base.numel())
-        simple_err_sq += float(((w_simple.to(torch.float32) - w_base.to(torch.float32)) - delta).pow(2).sum().item())
+        simple_err_sq += float(
+            ((w_simple.to(torch.float32) - w_base.to(torch.float32)) - delta).pow(2).sum().item()
+        )
         delta_sq_total += float(delta.pow(2).sum().item())
         mod.weight.data.copy_(w_simple)
+        simple_weights_cpu[k] = w_simple.detach().cpu().contiguous()
 
     simple_logit_metrics = _eval_logit_divergence(model, eval_inputs, ref_logits)
     print("SIMPLE BF16 LOGIT METRICS:", json.dumps(simple_logit_metrics), flush=True)  # noqa: T201
 
-    # Pass 2: GPTQ Error-Diffusion BF16 merge on all 258 layers
+    # Pass 2: Parallel GPTQ Error-Diffusion BF16 merge on all 258 layers
     for k in target_keys:
         mod = named_mods[key_to_mod[k]]
         w_base = base_weights_backup[k]
@@ -488,8 +586,231 @@ def merge_lora_gptq_bf16_to_checkpoint(
     gptq_logit_metrics = _eval_logit_divergence(model, eval_inputs, ref_logits)
     print("GPTQ ERROR-DIFFUSION BF16 LOGIT METRICS:", json.dumps(gptq_logit_metrics), flush=True)  # noqa: T201
 
-    # Free GPU memory before streaming shard export
+    # Free Pass 2 Hessians before optional Pass 3 (Sequential Cross-Covariance GPTQ)
     hessians.clear()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    seq_gptq_weights_cpu: dict[str, torch.Tensor] = {}
+    seq_logit_metrics: dict[str, float] | None = None
+    seq_fallbacks = 0
+
+    if merge_mode in ("sequential", "auto"):
+        # Group LoRA target keys by decoder layer index (0..N-1) for layer-by-layer drift compensation
+        layer_re = re.compile(r"^(.*\.layers\.(\d+))\.")
+        layers_by_idx: dict[int, tuple[str, list[str]]] = {}
+        unlayered: list[str] = []
+        for k in target_keys:
+            mname = key_to_mod[k]
+            m = layer_re.match(mname)
+            if m:
+                lidx = int(m.group(2))
+                lpath = m.group(1)
+                if lidx not in layers_by_idx:
+                    layers_by_idx[lidx] = (lpath, [])
+                layers_by_idx[lidx][1].append(k)
+            else:
+                unlayered.append(k)
+
+        class _StopAfterLayer(Exception):
+            pass
+
+        seq_inputs = [ids[:, :seq_calib_tokens] for ids in tokenized_calib]
+        seq_locked_gpu: dict[str, torch.Tensor] = {}
+        print(  # noqa: T201
+            f"Running Sequential Cross-Covariance GPTQ across {len(layers_by_idx)} layers "
+            f"({len(seq_inputs)} trajectories x <= {seq_calib_tokens} tok, damp={seq_damp_percent})...",
+            flush=True,
+        )
+
+        # Pre-upload LoRA A/B once on GPU for reference-pass hooks
+        lora_ab_gpu: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
+            k: (
+                pairs[k][0].to(device=device, dtype=torch.float32),
+                pairs[k][1].to(device=device, dtype=torch.float32),
+            )
+            for k in target_keys
+        }
+
+        for lidx in sorted(layers_by_idx.keys()):
+            lpath, lkeys = layers_by_idx[lidx]
+            l_group_rep: dict[str, str] = {}
+            for k in lkeys:
+                gk = key_to_group[k]
+                if gk not in l_group_rep:
+                    l_group_rep[gk] = key_to_mod[k]
+
+            h_q: dict[str, torch.Tensor] = {}
+            c_x: dict[str, torch.Tensor] = {}
+            n_tok_g: dict[str, int] = defaultdict(int)
+
+            # Build reusable LoRA post-hooks for layers <= lidx
+            active_lora_keys = [
+                k
+                for prev_i in sorted(layers_by_idx.keys())
+                if prev_i <= lidx
+                for k in layers_by_idx[prev_i][1]
+            ]
+
+            def _stop_hook(_m: Any, _in: Any, _out: Any) -> None:
+                raise _StopAfterLayer
+
+            stop_handle = named_mods[lpath].register_forward_hook(_stop_hook)
+            try:
+                for ids in seq_inputs:
+                    inp_gpu = ids.to(device)
+
+                    # (1) Reference pass up to layer lidx with exact FP32-LoRA weights
+                    for pk in active_lora_keys:
+                        named_mods[key_to_mod[pk]].weight.data = base_weights_backup[pk]
+                    ref_x: dict[str, torch.Tensor] = {}
+                    ref_handles: list[Any] = []
+                    for pk in active_lora_keys:
+                        a_m, b_m = lora_ab_gpu[pk]
+                        ref_handles.append(
+                            named_mods[key_to_mod[pk]].register_forward_hook(
+                                _make_lora_hook(a_m, b_m)
+                            )
+                        )
+
+                    def _make_cap_hook(
+                        gk_name: str,
+                        store: dict[str, torch.Tensor],
+                    ):
+                        def _cap(_mod: Any, inputs: tuple[Any, ...]) -> None:
+                            store[gk_name] = inputs[0].reshape(-1, inputs[0].shape[-1]).to(
+                                torch.float32
+                            )
+
+                        return _cap
+
+                    for gk, rep in l_group_rep.items():
+                        ref_handles.append(
+                            named_mods[rep].register_forward_pre_hook(_make_cap_hook(gk, ref_x))
+                        )
+                    with torch.no_grad(), contextlib.suppress(_StopAfterLayer):
+                        model(input_ids=inp_gpu, use_cache=False)
+                    for rh in ref_handles:
+                        rh.remove()
+
+                    # (2) Quantized pass up to layer lidx with layers 0..lidx-1 ALREADY in BF16
+                    for pk, q_t in seq_locked_gpu.items():
+                        named_mods[key_to_mod[pk]].weight.data = q_t
+                    for lk in lkeys:
+                        named_mods[key_to_mod[lk]].weight.data = base_weights_backup[lk]
+                    q_x: dict[str, torch.Tensor] = {}
+                    q_handles: list[Any] = []
+                    for gk, rep in l_group_rep.items():
+                        q_handles.append(
+                            named_mods[rep].register_forward_pre_hook(_make_cap_hook(gk, q_x))
+                        )
+                    with torch.no_grad(), contextlib.suppress(_StopAfterLayer):
+                        model(input_ids=inp_gpu, use_cache=False)
+                    for qh in q_handles:
+                        qh.remove()
+
+                    for gk in l_group_rep:
+                        if gk not in ref_x or gk not in q_x:
+                            continue
+                        x_r = ref_x[gk]
+                        x_q = q_x[gk]
+                        nt = int(x_q.shape[0])
+                        if nt == 0:
+                            continue
+                        gram_h = x_q.T @ x_q
+                        gram_c = x_r.T @ x_q
+                        if gk not in h_q:
+                            h_q[gk] = gram_h
+                            c_x[gk] = gram_c
+                        else:
+                            h_q[gk] += gram_h
+                            c_x[gk] += gram_c
+                        n_tok_g[gk] += nt
+                    ref_x.clear()
+                    q_x.clear()
+            finally:
+                stop_handle.remove()
+
+            for gk in h_q:
+                denom = max(1, n_tok_g[gk])
+                h_q[gk].div_(denom)
+                c_x[gk].div_(denom)
+
+            # Solve drift-compensated BF16 weights for layer lidx & lock them on GPU
+            for k in lkeys:
+                w_base = base_weights_backup[k]
+                a_f, b_f = lora_ab_gpu[k]
+                w_star = w_base.to(torch.float32) + eff_scale * (b_f @ a_f)
+                gk = key_to_group[k]
+                if gk in h_q:
+                    w_seq, sstats = gptq_round_weight_bf16_cross_cov(
+                        w_star,
+                        h_q[gk],
+                        c_x[gk],
+                        blocksize=blocksize,
+                        damp_percent=seq_damp_percent,
+                    )
+                    seq_fallbacks += int(sstats.get("fallback_to_simple", 0.0))
+                else:
+                    w_seq = w_star.to(torch.bfloat16)
+                    seq_fallbacks += 1
+                seq_locked_gpu[k] = w_seq
+                seq_gptq_weights_cpu[k] = w_seq.detach().cpu().contiguous()
+                named_mods[key_to_mod[k]].weight.data = w_seq
+
+            h_q.clear()
+            c_x.clear()
+            if (lidx + 1) % 7 == 0 or lidx == max(layers_by_idx.keys()):
+                print(  # noqa: T201
+                    f"  Sequential-GPTQ layer {lidx + 1}/{len(layers_by_idx)} locked "
+                    f"(fallbacks={seq_fallbacks})",
+                    flush=True,
+                )
+
+        for k in unlayered:
+            w_u = gptq_weights_cpu[k].to(device=device)
+            seq_gptq_weights_cpu[k] = gptq_weights_cpu[k]
+            named_mods[key_to_mod[k]].weight.data = w_u
+
+        seq_logit_metrics = _eval_logit_divergence(model, eval_inputs, ref_logits)
+        print(  # noqa: T201
+            "SEQUENTIAL CROSS-COV GPTQ BF16 LOGIT METRICS:",
+            json.dumps(seq_logit_metrics),
+            flush=True,
+        )
+        seq_locked_gpu.clear()
+        lora_ab_gpu.clear()
+
+    # Select winning weights according to merge_mode (auto chooses minimum 42-layer final SymKL)
+    candidates: dict[str, tuple[dict[str, float], dict[str, torch.Tensor]]] = {
+        "simple_bf16": (simple_logit_metrics, simple_weights_cpu),
+        "parallel_gptq_bf16": (gptq_logit_metrics, gptq_weights_cpu),
+    }
+    if seq_logit_metrics is not None and seq_gptq_weights_cpu:
+        candidates["sequential_gptq_bf16"] = (seq_logit_metrics, seq_gptq_weights_cpu)
+
+    if merge_mode == "parallel":
+        chosen_mode = "parallel_gptq_bf16"
+    elif merge_mode == "sequential" and "sequential_gptq_bf16" in candidates:
+        chosen_mode = "sequential_gptq_bf16"
+    else:
+        chosen_mode = min(
+            candidates.keys(),
+            key=lambda m: (
+                candidates[m][0]["mean_sym_kl"],
+                candidates[m][0]["mean_logit_l2"],
+            ),
+        )
+    chosen_logit_metrics, chosen_weights_cpu = candidates[chosen_mode]
+    print(  # noqa: T201
+        f"SELECTED MERGE MODE: {chosen_mode} "
+        f"(sym_kl={chosen_logit_metrics['mean_sym_kl']}, "
+        f"l2={chosen_logit_metrics['mean_logit_l2']}, "
+        f"top1={chosen_logit_metrics['top1_agreement']})",
+        flush=True,
+    )
+
+    # Free GPU memory before streaming shard export
     base_weights_backup.clear()
     ref_logits.clear()
     del model
@@ -533,8 +854,8 @@ def merge_lora_gptq_bf16_to_checkpoint(
     for shard_path, keys in shard_files:
         with safe_open(str(shard_path), framework="pt", device="cpu") as f:
             for k in keys:
-                if k in gptq_weights_cpu:
-                    out_t = gptq_weights_cpu[k]
+                if k in chosen_weights_cpu:
+                    out_t = chosen_weights_cpu[k]
                     folded_keys.add(k)
                 else:
                     out_t = f.get_tensor(k)
@@ -617,14 +938,20 @@ def merge_lora_gptq_bf16_to_checkpoint(
             100.0 * (1.0 - gptq_proxy_total / max(1e-12, simple_proxy_total)), 2
         ),
         "fallback_layers": fallbacks,
+        "selected_merge_mode": chosen_mode,
+        "merge_mode_requested": merge_mode,
+        "seq_damp_percent": seq_damp_percent,
+        "seq_fallback_layers": seq_fallbacks,
         "by_projection": proj_ratios,
         "logit_metrics_simple_bf16": simple_logit_metrics,
         "logit_metrics_gptq_bf16": gptq_logit_metrics,
+        "logit_metrics_sequential_gptq_bf16": seq_logit_metrics,
+        "logit_metrics_selected": chosen_logit_metrics,
         "logit_l2_reduction_pct": round(
             100.0
             * (
                 1.0
-                - gptq_logit_metrics["mean_logit_l2"]
+                - chosen_logit_metrics["mean_logit_l2"]
                 / max(1e-12, simple_logit_metrics["mean_logit_l2"])
             ),
             2,
@@ -633,7 +960,7 @@ def merge_lora_gptq_bf16_to_checkpoint(
             100.0
             * (
                 1.0
-                - gptq_logit_metrics["mean_sym_kl"]
+                - chosen_logit_metrics["mean_sym_kl"]
                 / max(1e-12, simple_logit_metrics["mean_sym_kl"])
             ),
             2,
@@ -659,11 +986,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             "projects/gemma_decompile/configs/halo/templates/gemma4-text-thinking-on.jinja"
         ),
     )
-    parser.add_argument("--calib-samples", type=int, default=64)
-    parser.add_argument("--max-calib-tokens", type=int, default=4096)
+    parser.add_argument("--calib-samples", type=int, default=128)
+    parser.add_argument("--max-calib-tokens", type=int, default=2048)
+    parser.add_argument("--seq-calib-tokens", type=int, default=1024)
     parser.add_argument("--weight-scale", type=float, default=1.0)
     parser.add_argument("--blocksize", type=int, default=128)
     parser.add_argument("--damp-percent", type=float, default=0.01)
+    parser.add_argument("--seq-damp-percent", type=float, default=0.05)
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "parallel", "sequential"),
+        default="auto",
+        help="BF16 merge strategy; 'auto' picks lowest 42-layer final logit SymKL.",
+    )
     parser.add_argument("--report-json", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -681,7 +1016,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         weight_scale=args.weight_scale,
         blocksize=args.blocksize,
         damp_percent=args.damp_percent,
+        seq_damp_percent=args.seq_damp_percent,
         max_calib_tokens=args.max_calib_tokens,
+        seq_calib_tokens=args.seq_calib_tokens,
+        merge_mode=args.mode,
     )
     rendered = json.dumps(summary, indent=2)
     if args.report_json is not None:

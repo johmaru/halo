@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -346,11 +347,32 @@ def test_evaluate_model_vllm_thinking_on_wires_template_probe_and_extra_body(tmp
 
     def _fake_eval_rows(rows: list[Any], *, openai_config: Any, predictions_path: Path, **_kw: Any):
         captured_api_cfgs.append(openai_config)
-        predictions_path.write_text(
-            '{"status":"ok","compiled":true,"warning_count":0,"ghidra_artifacts":[],"safety_violations":[],"passed_cases":2,"total_cases":2,"reward":1.0,"finish_reason":"stop","api_error":""}\n',
-            encoding="utf-8",
-        )
+        lines = [
+            json.dumps(
+                {
+                    "func_id": r["func_id"],
+                    "opt_level": r.get("opt_level", "O2"),
+                    "status": "ok",
+                    "compiled": True,
+                    "warning_count": 0,
+                    "ghidra_artifacts": [],
+                    "safety_violations": [],
+                    "passed_cases": 2,
+                    "total_cases": 2,
+                    "reward": 1.0,
+                    "finish_reason": "stop",
+                    "api_error": "",
+                }
+            )
+            for r in rows
+        ]
+        predictions_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return []
+
+    def _fake_load(spec: str, **_kw: Any) -> list[dict[str, Any]]:
+        if spec.endswith(":hard"):
+            return [{"func_id": "h0", "opt_level": "O3"}]
+        return [{"func_id": "s0", "opt_level": "O2"}]
 
     probe_mock = MagicMock()
     with (
@@ -359,7 +381,7 @@ def test_evaluate_model_vllm_thinking_on_wires_template_probe_and_extra_body(tmp
         patch("scripts.eval_baseline.eval_submission._run_vllm_thinking_probe", probe_mock),
         patch("scripts.eval_baseline.eval_submission._build_prompt_token_counter", return_value=None),
         patch("scripts.eval_baseline.eval_submission._stop_process"),
-        patch("scripts.eval_baseline.eval_submission.load_eval_dataset", return_value=[{"func_id": "f0"}]),
+        patch("scripts.eval_baseline.eval_submission.load_eval_dataset", side_effect=_fake_load),
         patch("scripts.eval_baseline.eval_submission.evaluate_rows", side_effect=_fake_eval_rows),
     ):
         reps = _evaluate_model_vllm(
@@ -372,8 +394,8 @@ def test_evaluate_model_vllm_thinking_on_wires_template_probe_and_extra_body(tmp
             max_model_len=24576,
             max_tokens=16384,
             temperature=0.0,
-            concurrency=32,
-            gpu_memory_utilization=0.90,
+            concurrency=96,
+            gpu_memory_utilization=0.92,
             compiler=None,
             limit=None,
             thinking_on=True,
@@ -382,8 +404,9 @@ def test_evaluate_model_vllm_thinking_on_wires_template_probe_and_extra_body(tmp
     assert len(captured_serve) == 1
     assert str(DEFAULT_THINKING_ON_TEMPLATE) in captured_serve[0]
     assert "24576" in captured_serve[0]
+    assert "--max-num-seqs" in captured_serve[0]
     probe_mock.assert_called_once()
-    assert len(captured_api_cfgs) == 2
+    assert len(captured_api_cfgs) == 1
     for cfg in captured_api_cfgs:
         assert cfg.max_tokens == 16384
         assert cfg.max_model_len == 24576

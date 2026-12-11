@@ -416,6 +416,7 @@ def _evaluate_model_vllm(
 ) -> list[dict[str, Any]]:
     port = _find_free_port()
     log_path = output_dir / f"vllm_{tag}.log"
+    max_num_seqs = max(128, int(concurrency))
     serve_cmd = [
         "vllm",
         "serve",
@@ -434,6 +435,8 @@ def _evaluate_model_vllm(
         str(max_model_len),
         "--gpu-memory-utilization",
         f"{gpu_memory_utilization:g}",
+        "--max-num-seqs",
+        str(max_num_seqs),
         "--enable-prefix-caching",
     ]
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -475,29 +478,73 @@ def _evaluate_model_vllm(
             t0 = time.monotonic()
             std_pred_path = seed_dir / "standard_predictions.jsonl"
             hrd_pred_path = seed_dir / "hard_predictions.jsonl"
-            evaluate_rows(
-                std_rows,
-                mode="openai_api",
-                verifier_config=verifier_cfg,
-                openai_config=api_cfg,
-                api_concurrency=concurrency,
-                predictions_path=std_pred_path,
-                resume=False,
-                progress_stream=sys.stdout,
-            )
-            evaluate_rows(
-                hrd_rows,
-                mode="openai_api",
-                verifier_config=verifier_cfg,
-                openai_config=api_cfg,
-                api_concurrency=concurrency,
-                predictions_path=hrd_pred_path,
-                resume=False,
-                progress_stream=sys.stdout,
-            )
+            if thinking_on and std_rows and hrd_rows:
+                # Fuse Standard + Hard into one LPT-ordered (longest-first) concurrent wave per seed
+                # to eliminate the standard->hard straggler barrier while keeping outputs separated.
+                tagged_rows: list[dict[str, Any]] = []
+                for r in hrd_rows:
+                    tagged_rows.append({**r, "_eval_suite": "hard"})
+                for r in std_rows:
+                    tagged_rows.append({**r, "_eval_suite": "standard"})
+                tagged_rows.sort(
+                    key=lambda row: (
+                        0 if row["_eval_suite"] == "hard" else 1,
+                        -(len(str(row.get("asm", ""))) + len(str(row.get("ghidra_pseudo_c", "")))),
+                    )
+                )
+                combined_pred_path = seed_dir / "combined_predictions.jsonl"
+                evaluate_rows(
+                    tagged_rows,
+                    mode="openai_api",
+                    verifier_config=verifier_cfg,
+                    openai_config=api_cfg,
+                    api_concurrency=concurrency,
+                    predictions_path=combined_pred_path,
+                    resume=False,
+                    progress_stream=sys.stdout,
+                )
+                hard_keys = {(str(r["func_id"]), str(r.get("opt_level", ""))) for r in hrd_rows}
+                all_preds = _load_jsonl_predictions(combined_pred_path)
+                std_preds = [
+                    p
+                    for p in all_preds
+                    if (str(p.get("func_id", "")), str(p.get("opt_level", ""))) not in hard_keys
+                ]
+                hrd_preds = [
+                    p
+                    for p in all_preds
+                    if (str(p.get("func_id", "")), str(p.get("opt_level", ""))) in hard_keys
+                ]
+                std_pred_path.write_text(
+                    "\n".join(json.dumps(p) for p in std_preds) + "\n", encoding="utf-8"
+                )
+                hrd_pred_path.write_text(
+                    "\n".join(json.dumps(p) for p in hrd_preds) + "\n", encoding="utf-8"
+                )
+            else:
+                evaluate_rows(
+                    std_rows,
+                    mode="openai_api",
+                    verifier_config=verifier_cfg,
+                    openai_config=api_cfg,
+                    api_concurrency=concurrency,
+                    predictions_path=std_pred_path,
+                    resume=False,
+                    progress_stream=sys.stdout,
+                )
+                evaluate_rows(
+                    hrd_rows,
+                    mode="openai_api",
+                    verifier_config=verifier_cfg,
+                    openai_config=api_cfg,
+                    api_concurrency=concurrency,
+                    predictions_path=hrd_pred_path,
+                    resume=False,
+                    progress_stream=sys.stdout,
+                )
+                std_preds = _load_jsonl_predictions(std_pred_path)
+                hrd_preds = _load_jsonl_predictions(hrd_pred_path)
             elapsed_s = round(time.monotonic() - t0, 2)
-            std_preds = _load_jsonl_predictions(std_pred_path)
-            hrd_preds = _load_jsonl_predictions(hrd_pred_path)
             metrics = compute_combined_metrics(std_preds, hrd_preds)
             per_seed.append(
                 {
@@ -844,9 +891,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max generation tokens (default: 16384 under --thinking-on, else 8192).",
     )
     parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
-    parser.add_argument("--concurrency", type=int, default=32, help="vLLM API concurrency.")
     parser.add_argument(
-        "--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory fraction."
+        "--concurrency",
+        type=int,
+        default=None,
+        help="vLLM API concurrency (default: 96 under --thinking-on, else 32).",
+    )
+    parser.add_argument(
+        "--gpu-memory-utilization", type=float, default=0.92, help="vLLM GPU memory fraction."
     )
     parser.add_argument(
         "--hf-batch-size", type=int, default=16, help="Batch size for --backend hf fallback."
@@ -875,6 +927,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         targets.append(("baseline", args.baseline_model))
     targets.append(("final", args.model))
 
+    resolved_concurrency = (
+        int(args.concurrency)
+        if args.concurrency is not None
+        else (96 if bool(args.thinking_on) else 32)
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     models_out: dict[str, Any] = {}
     for tag, model_id in targets:
@@ -889,7 +946,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_model_len=max_model_len,
                 max_tokens=max_tokens,
                 temperature=args.temperature,
-                concurrency=args.concurrency,
+                concurrency=resolved_concurrency,
                 gpu_memory_utilization=args.gpu_memory_utilization,
                 compiler=args.compiler,
                 limit=args.limit,
