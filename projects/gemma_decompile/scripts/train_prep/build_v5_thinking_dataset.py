@@ -275,6 +275,16 @@ def select_kl_anchor_record(
 def _build_token_counter(tokenizer_model: str | None) -> Callable[[str], int] | None:
     if not tokenizer_model:
         return None
+    p = Path(tokenizer_model)
+    if p.is_file() and p.name.endswith(".json"):
+        from tokenizers import Tokenizer  # noqa: PLC0415
+
+        fast_tok = Tokenizer.from_file(str(p))
+
+        def _count_fast(text: str) -> int:
+            return len(fast_tok.encode(text, add_special_tokens=False).ids)
+
+        return _count_fast
     from transformers import AutoTokenizer  # noqa: PLC0415
 
     tok = AutoTokenizer.from_pretrained(tokenizer_model)
