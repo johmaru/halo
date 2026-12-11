@@ -58,7 +58,7 @@ train_image = (
             "PYTHONPATH": "/workspace/projects/gemma_decompile/scripts/train/halo_compat:/workspace",
             "CUDA_DEVICE_MAX_CONNECTIONS": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "HF_HOME": f"{MOUNT_DIR}/hf",
+            "HF_HOME": "/tmp/hf",
             "HF_DATASETS_CACHE": "/tmp/hf_datasets",
             "TMPDIR": "/tmp",
             "HALO_DATASET_NUM_PROC": "1",
@@ -82,11 +82,14 @@ vllm_image = (
         "clang libc6-dev curl "
         "&& rm -rf /var/lib/apt/lists/*",
         "python3 -m pip install -q 'datasets>=3.0' pyarrow",
+        "ln -sf $(command -v python3) /usr/bin/python "
+        "&& ln -sf $(command -v python3) /usr/local/bin/python "
+        "&& python --version",
     )
     .env(
         {
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "HF_HOME": f"{MOUNT_DIR}/hf",
+            "HF_HOME": "/tmp/hf",
             "HF_DATASETS_CACHE": "/tmp/hf_datasets",
             "TMPDIR": "/tmp",
         }
