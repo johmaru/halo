@@ -105,7 +105,7 @@ finetune:
     - "HuggingFace Jobs (vLLM): google/gemma-4-26B-A4B-it (cross-scale 26B MoE K=6 rollout ablation)"
   eval_command: "python projects/gemma_decompile/scripts/eval_baseline/eval_submission.py --thinking-on --model johmaru/revenant-e4b-thinking --eval-dataset johmaru/gemma-decompile-eval --seeds 42,43,44 --concurrency 96 --output-dir /tmp/halo_decompile_eval"
   eval_data: "johmaru/gemma-decompile-eval"
-  post: ""
+  post: "https://x.com/Johmaru_gamer/status/2131794128514257338"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -118,7 +118,7 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/johmaru/gemma-decompile-trajectories/resolve/main/trajectories.tar.gz"
 builds_on:
