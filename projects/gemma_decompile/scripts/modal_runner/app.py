@@ -633,8 +633,9 @@ def parallel_gptq_merge_modal(
     calib_config: str,
     output_subdir: str,
     label: str = "",
+    merge_mode: str = "parallel",
 ) -> dict[str, Any]:
-    """Run Parallel GPTQ BF16 merge on Modal H200 and persist pure BF16 checkpoint on Volume v2."""
+    """Run Parallel GPTQ or Simple BF16 merge on Modal H200 and persist pure BF16 checkpoint on Volume v2."""
     vol.reload()
     t0 = time.monotonic()
     started = datetime.now(UTC).isoformat()
@@ -673,7 +674,7 @@ def parallel_gptq_merge_modal(
         "--damp-percent",
         "0.01",
         "--mode",
-        "parallel",
+        merge_mode,
         "--report-json",
         str(report_p),
     ]
@@ -766,3 +767,137 @@ def eval_3repeat_modal(
     }
     _record_modal_telemetry({k: v for k, v in rec.items() if k != "summary"})
     return rec
+
+
+@app.function(
+    image=vllm_image,
+    cpu=4.0,
+    memory=16384,
+    volumes={MOUNT_DIR: vol},
+    secrets=[hf_secret],
+    timeout=3600,
+)
+def backup_hf_model_to_volume(
+    repo_id: str,
+    revision: str,
+    backup_subdir: str,
+) -> dict[str, Any]:
+    """Back up an exact HF Hub model revision completely onto Modal Volume v2 (CPU-only)."""
+    vol.reload()
+    t0 = time.monotonic()
+    from huggingface_hub import HfApi, snapshot_download  # noqa: PLC0415
+
+    api = HfApi()
+    info = api.model_info(repo_id=repo_id, revision=revision, files_metadata=True)
+    expected = {
+        s.rfilename: int(s.size)
+        for s in (info.siblings or [])
+        if s.size is not None and not s.rfilename.startswith(".git")
+    }
+
+    dst = Path(MOUNT_DIR) / "backups" / backup_subdir
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+
+    snapshot_download(
+        repo_id=repo_id,
+        revision=revision,
+        local_dir=str(dst),
+    )
+    shutil.rmtree(dst / ".cache", ignore_errors=True)
+
+    verified: dict[str, int] = {}
+    for rel, exp_sz in sorted(expected.items()):
+        fp = dst / rel
+        if not fp.is_file():
+            raise FileNotFoundError(f"Backup missing expected file: {rel}")
+        act_sz = fp.stat().st_size
+        if act_sz != exp_sz:
+            raise RuntimeError(f"Backup size mismatch for {rel}: got {act_sz}, expected {exp_sz}")
+        verified[rel] = act_sz
+
+    manifest = {
+        "repo_id": repo_id,
+        "revision_requested": revision,
+        "resolved_sha": info.sha,
+        "backup_vol_path": str(dst),
+        "num_files": len(verified),
+        "total_bytes": sum(verified.values()),
+        "files": verified,
+        "backed_up_utc": datetime.now(UTC).isoformat(),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+    (dst / "backup_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    vol.commit()
+    return manifest
+
+
+@app.function(
+    image=vllm_image,
+    cpu=4.0,
+    memory=16384,
+    volumes={MOUNT_DIR: vol},
+    secrets=[hf_secret],
+    timeout=3600,
+)
+def upload_volume_model_to_hf(
+    merged_vol_path: str,
+    repo_id: str,
+    commit_message: str,
+    private: bool = True,
+) -> dict[str, Any]:
+    """Upload a verified BF16 checkpoint from Modal Volume v2 to HF Hub cleanly (CPU-only)."""
+    vol.reload()
+    t0 = time.monotonic()
+    from huggingface_hub import HfApi  # noqa: PLC0415
+
+    src = Path(merged_vol_path)
+    if not src.is_dir():
+        raise FileNotFoundError(f"Merged checkpoint directory not found: {src}")
+    for req in ("config.json", "tokenizer.json", "tokenizer_config.json"):
+        if not (src / req).is_file():
+            raise FileNotFoundError(f"Merged checkpoint missing required file {req} in {src}")
+    sf_files = sorted(src.glob("model*.safetensors"))
+    if not sf_files:
+        raise FileNotFoundError(f"No model*.safetensors found in {src}")
+
+    api = HfApi()
+    api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
+    api.upload_folder(
+        folder_path=str(src),
+        repo_id=repo_id,
+        repo_type="model",
+        commit_message=commit_message,
+        ignore_patterns=[
+            ".tmp*",
+            "*/.tmp*",
+            "*.tmp",
+            ".fuse_hidden*",
+            "*/.fuse_hidden*",
+            ".cache*",
+            "*/.cache*",
+            "backup_manifest.json",
+        ],
+        delete_patterns=[
+            "model*.safetensors",
+            "model.safetensors.index.json",
+            ".tmp*",
+            "*.tmp",
+            ".fuse_hidden*",
+        ],
+    )
+    info = api.model_info(repo_id=repo_id, files_metadata=True)
+    files = {s.rfilename: int(s.size or 0) for s in (info.siblings or [])}
+    bad_tmp = [f for f in files if ".tmp" in f or ".fuse_hidden" in f]
+    if bad_tmp:
+        raise RuntimeError(f"Temporary files detected on Hub after upload: {bad_tmp}")
+    return {
+        "repo_id": repo_id,
+        "private": info.private,
+        "sha": info.sha,
+        "num_files": len(files),
+        "total_bytes": sum(files.values()),
+        "files": files,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }

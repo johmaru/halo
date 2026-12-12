@@ -794,7 +794,9 @@ def merge_lora_gptq_bf16_to_checkpoint(
     if seq_logit_metrics is not None and seq_gptq_weights_cpu:
         candidates["sequential_gptq_bf16"] = (seq_logit_metrics, seq_gptq_weights_cpu)
 
-    if merge_mode == "parallel":
+    if merge_mode == "simple":
+        chosen_mode = "simple_bf16"
+    elif merge_mode == "parallel":
         chosen_mode = "parallel_gptq_bf16"
     elif merge_mode == "sequential" and "sequential_gptq_bf16" in candidates:
         chosen_mode = "sequential_gptq_bf16"
@@ -1000,7 +1002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seq-damp-percent", type=float, default=0.05)
     parser.add_argument(
         "--mode",
-        choices=("auto", "parallel", "sequential"),
+        choices=("auto", "parallel", "sequential", "simple"),
         default="auto",
         help="BF16 merge strategy; 'auto' picks lowest 42-layer final logit SymKL.",
     )
