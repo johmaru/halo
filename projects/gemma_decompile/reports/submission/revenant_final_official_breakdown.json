@@ -1,0 +1,193 @@
+{
+  "hf_job_id": "6b1d18efcc12545d656510b0",
+  "models": {
+    "baseline": {
+      "by_category_pct": {
+        "hard:hard_jumptable_fsm": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "hard:hard_multi_func_tu": {
+          "mean": 22.22,
+          "std": 9.62
+        },
+        "hard:hard_simd_vectorized": {
+          "mean": 27.78,
+          "std": 19.25
+        },
+        "hard:hard_struct_layout": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "standard:array_pointer": {
+          "mean": 36.11,
+          "std": 2.78
+        },
+        "standard:bitwise": {
+          "mean": 61.11,
+          "std": 2.78
+        },
+        "standard:control_arithmetic": {
+          "mean": 37.04,
+          "std": 3.21
+        },
+        "standard:hash_checksum": {
+          "mean": 38.89,
+          "std": 2.78
+        },
+        "standard:state_machine": {
+          "mean": 23.15,
+          "std": 3.21
+        },
+        "standard:struct_layout": {
+          "mean": 51.85,
+          "std": 3.21
+        }
+      },
+      "mean_completion_tokens": {
+        "hard": 6333.8,
+        "standard": 4478.5
+      },
+      "standard_by_opt_level_pct": {
+        "O1": {
+          "mean": 46.76,
+          "std": 2.12
+        },
+        "O2": {
+          "mean": 38.89,
+          "std": 3.67
+        },
+        "O3": {
+          "mean": 38.43,
+          "std": 1.6
+        }
+      }
+    },
+    "final": {
+      "by_category_pct": {
+        "hard:hard_jumptable_fsm": {
+          "mean": 5.56,
+          "std": 9.62
+        },
+        "hard:hard_multi_func_tu": {
+          "mean": 11.11,
+          "std": 9.62
+        },
+        "hard:hard_simd_vectorized": {
+          "mean": 22.22,
+          "std": 9.62
+        },
+        "hard:hard_struct_layout": {
+          "mean": 0.0,
+          "std": 0.0
+        },
+        "standard:array_pointer": {
+          "mean": 51.85,
+          "std": 4.24
+        },
+        "standard:bitwise": {
+          "mean": 53.7,
+          "std": 4.24
+        },
+        "standard:control_arithmetic": {
+          "mean": 45.37,
+          "std": 8.49
+        },
+        "standard:hash_checksum": {
+          "mean": 41.67,
+          "std": 5.56
+        },
+        "standard:state_machine": {
+          "mean": 28.7,
+          "std": 6.99
+        },
+        "standard:struct_layout": {
+          "mean": 62.96,
+          "std": 6.42
+        }
+      },
+      "mean_completion_tokens": {
+        "hard": 6561.1,
+        "standard": 4584.6
+      },
+      "standard_by_opt_level_pct": {
+        "O1": {
+          "mean": 55.09,
+          "std": 6.85
+        },
+        "O2": {
+          "mean": 44.91,
+          "std": 3.5
+        },
+        "O3": {
+          "mean": 42.13,
+          "std": 2.89
+        }
+      }
+    }
+  },
+  "total_eval_wall_minutes": 25.03,
+  "total_eval_wall_seconds": 1502,
+  "transitions_3seed_sum": {
+    "hard": {
+      "F->F": 59,
+      "F->P": 4,
+      "P->F": 6,
+      "P->P": 3
+    },
+    "standard": {
+      "F->F": 283,
+      "F->P": 97,
+      "P->F": 58,
+      "P->P": 210
+    }
+  },
+  "transitions_per_seed": {
+    "hard": {
+      "42": {
+        "F->F": 21,
+        "F->P": 0,
+        "P->F": 1,
+        "P->P": 2,
+        "net": -1
+      },
+      "43": {
+        "F->F": 20,
+        "F->P": 2,
+        "P->F": 2,
+        "P->P": 0,
+        "net": 0
+      },
+      "44": {
+        "F->F": 18,
+        "F->P": 2,
+        "P->F": 3,
+        "P->P": 1,
+        "net": -1
+      }
+    },
+    "standard": {
+      "42": {
+        "F->F": 97,
+        "F->P": 28,
+        "P->F": 27,
+        "P->P": 64,
+        "net": 1
+      },
+      "43": {
+        "F->F": 96,
+        "F->P": 33,
+        "P->F": 14,
+        "P->P": 73,
+        "net": 19
+      },
+      "44": {
+        "F->F": 90,
+        "F->P": 36,
+        "P->F": 17,
+        "P->P": 73,
+        "net": 19
+      }
+    }
+  }
+}

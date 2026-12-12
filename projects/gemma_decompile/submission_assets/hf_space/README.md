@@ -1,14 +1,14 @@
 ---
-title: Sign-Guaranteed On-Policy Offline GRPO for Gemma-4 C11 Decompilation
+title: Revenant-E4B-Thinking — Thinking-ON Offline GRPO & Parallel GPTQ BF16 Merging
 emoji: 🔬
 colorFrom: blue
 colorTo: indigo
 sdk: static
 pinned: false
-short_description: Halo Competition (ft-gemma) writeup by @johmaru
+short_description: Halo Competition (ft-gemma & modal) writeup by @johmaru
 ---
 
-# Sign-Guaranteed On-Policy Offline GRPO for Gemma-4 C11 Decompilation
+# Revenant-E4B-Thinking: Thinking-ON Sign-Guaranteed Offline GRPO & Activation-Aware Parallel GPTQ BF16 Merging for Compiler-Verified C11 Decompilation
 
-Static HTML technical writeup for the **White Circle Halo Competition** (`ft-gemma` track).  
+Static HTML technical writeup for the **White Circle Halo Competition** (`ft-gemma` track & `modal` partner track).  
 Team lead: `@johmaru`

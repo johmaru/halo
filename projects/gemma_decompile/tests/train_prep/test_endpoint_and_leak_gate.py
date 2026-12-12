@@ -592,9 +592,15 @@ def test_upload_train_datasets_v2_preserves_all_four_configs_and_private_true(
 ) -> None:
     assert VALID_TRAIN_CONFIGS == (
         "sft",
+        "sft_star_e4b",
         "env_grpo",
         "offline_grpo",
         "offline_grpo_v2",
+        "offline_grpo_v3",
+        "offline_grpo_thinking_on_v4",
+        "offline_grpo_thinking_on_v4_5",
+        "offline_grpo_thinking_on_v4_6",
+        "offline_grpo_thinking_on_v5",
         "offline_grpo_26b_v2",
         "rft_26b",
     )

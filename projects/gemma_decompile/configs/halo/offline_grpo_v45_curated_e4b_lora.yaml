@@ -9,8 +9,8 @@ chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-text-think
 force_chat_template: true
 attn_implementation: sdpa
 
-# --- Dataset (Modal Volume v2 local DatasetDict; bypasses HF Private storage quota) ---
-dataset: /mnt/halo/datasets/offline_grpo_v45_curated_dataset
+# --- Dataset (public Hub repo:config; natively loadable by Halo 1.3.0) ---
+dataset: johmaru/gemma-decompile-halo:offline_grpo_thinking_on_v4_5
 
 # --- Offline GRPO Hyperparameters (proven v4 trusted region) ---
 use_chunked_grpo_logprobs: true

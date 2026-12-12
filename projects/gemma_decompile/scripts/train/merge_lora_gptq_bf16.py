@@ -984,8 +984,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-model-dir", type=Path, required=True)
     parser.add_argument("--adapter-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--calib-dataset", default="johmaru/gemma-decompile-halo-v3-exp")
-    parser.add_argument("--calib-config", default="offline_grpo_thinking_on_v4")
+    parser.add_argument("--calib-dataset", default="johmaru/gemma-decompile-halo")
+    parser.add_argument("--calib-config", default="offline_grpo_thinking_on_v4_5")
     parser.add_argument(
         "--chat-template",
         type=Path,

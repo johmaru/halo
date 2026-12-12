@@ -13,8 +13,8 @@ chat_template: projects/gemma_decompile/configs/halo/templates/gemma4-text-think
 force_chat_template: true
 attn_implementation: sdpa
 
-# --- Dataset (isolated PRIVATE experiment repo; frozen Public johmaru/gemma-decompile-halo untouched) ---
-dataset: johmaru/gemma-decompile-halo-v3-exp:sft_star_e4b
+# --- Dataset (public Hub repo:config) ---
+dataset: johmaru/gemma-decompile-halo:sft_star_e4b
 conversation_field: messages
 packing: false
 max_length: 20480

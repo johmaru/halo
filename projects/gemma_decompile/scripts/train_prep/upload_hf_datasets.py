@@ -23,9 +23,15 @@ DEFAULT_TRAIN_REPO = "johmaru/gemma-decompile-halo"
 DEFAULT_EVAL_REPO = "johmaru/gemma-decompile-eval"
 VALID_TRAIN_CONFIGS: tuple[str, ...] = (
     "sft",
+    "sft_star_e4b",
     "env_grpo",
     "offline_grpo",
     "offline_grpo_v2",
+    "offline_grpo_v3",
+    "offline_grpo_thinking_on_v4",
+    "offline_grpo_thinking_on_v4_5",
+    "offline_grpo_thinking_on_v4_6",
+    "offline_grpo_thinking_on_v5",
     "offline_grpo_26b_v2",
     "rft_26b",
 )
@@ -248,10 +254,22 @@ def upload_train_datasets(
 
     dir_map: dict[str, Path] = {
         "sft": data_root / "train" / "sft_dataset",
+        "sft_star_e4b": data_root / "train" / "sft_star_e4b_dataset",
         "env_grpo": data_root / "train" / "env_grpo_dataset",
         "offline_grpo": offline_grpo_dir or (data_root / "train" / "offline_grpo_dataset"),
         "offline_grpo_v2": (
             offline_grpo_v2_dir or (data_root / "train" / "offline_grpo_v2_dataset")
+        ),
+        "offline_grpo_v3": data_root / "train" / "offline_grpo_v3_dataset",
+        "offline_grpo_thinking_on_v4": data_root / "train" / "offline_grpo_thinking_on_v4_dataset",
+        "offline_grpo_thinking_on_v4_5": (
+            data_root / "train" / "v45_curated" / "offline_grpo_v45_curated_dataset"
+        ),
+        "offline_grpo_thinking_on_v4_6": (
+            data_root / "train" / "v46_round2" / "offline_grpo_v46_round2_dataset"
+        ),
+        "offline_grpo_thinking_on_v5": (
+            data_root / "train" / "v5_thinking_on" / "offline_grpo_thinking_on_v5_dataset"
         ),
         "offline_grpo_26b_v2": (
             offline_grpo_26b_v2_dir or (data_root / "train" / "offline_grpo_26b_v2_dataset")

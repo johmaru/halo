@@ -654,7 +654,7 @@ def test_build_halo_datasets_preserve_thinking_and_v4_config(tmp_path: Path) -> 
         PROJECT_ROOT / "configs" / "halo" / "offline_grpo_v4_thinking_on_gemma4_e4b_lora.yaml"
     )
     cfg = yaml.safe_load(v4_yaml.read_text(encoding="utf-8"))
-    assert cfg["dataset"] == "johmaru/gemma-decompile-halo-v3-exp:offline_grpo_thinking_on_v4"
+    assert cfg["dataset"] == "johmaru/gemma-decompile-halo:offline_grpo_thinking_on_v4"
     assert cfg["chat_template"].endswith("gemma4-text-thinking-on.jinja")
     assert cfg["force_chat_template"] is True
     assert cfg["loss_type"] == "grpo"

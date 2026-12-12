@@ -25,6 +25,8 @@ tags:
 
 Built for the **White Circle Halo Competition** (`ft-gemma` track, Team lead: `@johmaru`).
 
+> **Primary Final Submission Checkpoint**: For our stronger **Thinking-ON + Parallel GPTQ BF16** flagship model (**`28.55%` Official HF / `31.02%` Modal Macro Pass@1**, **`47.38%` Standard Pass@1**, **`43.61%` Combined Micro Pass@1**), see [`johmaru/revenant-e4b-thinking`](https://huggingface.co/johmaru/revenant-e4b-thinking) and our writeup [`johmaru/halo-gemma4-decompile-writeup`](https://huggingface.co/spaces/johmaru/halo-gemma4-decompile-writeup). This repository preserves our fast **Thinking-OFF** Offline GRPO v2 checkpoint.
+
 ## Model Summary
 
 `johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged` is a post-trained **Gemma-4 E4B-it** (`google/gemma-4-E4B-it`) model trained with **Halo 1.3.0** to decompile stripped x86-64 System V assembly (`-O1/-O2/-O3`) paired with headless Ghidra pseudo-C into clean, zero-warning, compiler-verified C11 implementations.

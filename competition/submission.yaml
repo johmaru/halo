@@ -12,20 +12,21 @@ schema: 1
 # 1. What this is                                                                               (every track)
 # ------------------------------------------------------------------------------------------------------------
 track: "ft-gemma"
-partner_tracks: []
-title: "Sign-Guaranteed On-Policy Offline GRPO v2 for Compiler-Verified C11 Decompilation on Gemma-4 E4B-it"
-description: "Post-trained google/gemma-4-E4B-it with Halo 1.3.0 using Sign-Guaranteed On-Policy Offline GRPO v2 (strict-pass gated rewards {1.00, 0.95, 0.05, 0.00} ensuring every failing trajectory receives negative z_norm advantage, kl_beta=0.05, min_log_prob=-1.8, lr=1.5e-5, LoRA r=64 merged in FP32 at half-scale alpha=64) to improve execution-verified x86-64/Ghidra-to-C11 decompilation across -O1/-O2/-O3 Standard (216) and Hard (24) holdout suites with 0% truncation."
+partner_tracks:
+  - "modal"
+title: "Revenant-E4B-Thinking: Thinking-ON Sign-Guaranteed Offline GRPO & Activation-Aware Parallel GPTQ BF16 Merging for Compiler-Verified C11 Decompilation"
+description: "Post-trained google/gemma-4-E4B-it with Halo 1.3.0 using Thinking-ON Sign-Guaranteed On-Policy Offline GRPO v4.5-curated (group-relative strict-pass gated rewards {1.00, 0.98, 0.93, 0.15, 0.00} over 410 K=6 mixed groups + 57 high-confidence K=16 hard groups + 62 K=1 zero-warning KL retention anchors, loss_type=grpo, z_norm, kl_beta=0.05, min_log_prob=-1.8, lr=1.0e-5, LoRA r=64/alpha=128, 358 steps) merged into standard BF16 via single-pass Activation-Aware Parallel GPTQ Cholesky Error Diffusion (overcoming 77.92% BF16 sub-ULP zeroing and cutting 42-layer logit L2 distortion by 34.57%) to improve execution-verified x86-64/Ghidra-to-C11 decompilation with 0% truncation in 25.03 min on 1x H200."
 base_commit: "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
 # ------------------------------------------------------------------------------------------------------------
 run:
-  command: "python projects/gemma_decompile/scripts/eval_baseline/eval_submission.py --baseline-model google/gemma-4-E4B-it --model johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged --eval-dataset johmaru/gemma-decompile-eval --seeds 42,43,44 --output-dir /tmp/halo_decompile_eval"
-  config: "projects/gemma_decompile/configs/halo/offline_grpo_v2_gemma4_e4b_lora.yaml"
+  command: "python projects/gemma_decompile/scripts/eval_baseline/eval_submission.py --thinking-on --baseline-model google/gemma-4-E4B-it --model johmaru/revenant-e4b-thinking --eval-dataset johmaru/gemma-decompile-eval --seeds 42,43,44 --concurrency 96 --output-dir /tmp/halo_decompile_eval"
+  config: "projects/gemma_decompile/configs/halo/offline_grpo_v45_curated_e4b_lora.yaml"
   gpus: 1
   hardware: "H200"
-  minutes: 25.8
+  minutes: 25.03
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -33,37 +34,49 @@ run:
 result:
   metric: "Macro Suite Pass@1 (0.5 * Standard + 0.5 * Hard)"
   unit: "%"
-  baseline: 21.45
-  value: 26.62
+  baseline: 26.93
+  value: 28.55
   repeats: 3
   seed: 42
-  conditions: "1x H200, public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 (clang-18 CVerifier), BF16, Thinking-OFF (gemma4-text-thinking-toggle.jinja), temperature=0.0, max_model_len=24576, max_tokens=8192, concurrency=32, seeds=[42,43,44], johmaru/gemma-decompile-eval (standard N=216 + hard N=24)"
+  conditions: "1x H200 (HF Job 6b1d18efcc12545d656510b0, 1502s = 25.03 min total), public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0 (clang-18 CVerifier), BF16, Thinking-ON (gemma4-text-thinking-on.jinja, skip_special_tokens=False), temperature=0.0, max_model_len=24576, max_tokens=16384, concurrency=96, seeds=[42,43,44], johmaru/gemma-decompile-eval (standard N=216 + hard N=24)"
   points:
-    - {label: "Macro Suite Pass@1 (0.5 * Standard + 0.5 * Hard) [%]", baseline: 21.45, value: 26.62}
-    - {label: "Combined Micro Pass@1 (N=240) [%]", baseline: 36.39, value: 40.14}
-    - {label: "Standard Pass@1 (N=216) [%]", baseline: 40.12, value: 43.52}
-    - {label: "Hard Pass@1 (N=24) [%]", baseline: 2.78, value: 9.72}
-    - {label: "Macro Perfect Clean Pass@1 (reward=1.0, 0-warn, Ghidra-clean) [%]", baseline: 19.91, value: 24.38}
-    - {label: "Combined Micro Perfect Clean Pass@1 (N=240) [%]", baseline: 33.61, value: 37.22}
-    - {label: "Standard Perfect Clean Pass@1 (N=216) [%]", baseline: 37.04, value: 40.43}
-    - {label: "Hard Perfect Clean Pass@1 (N=24) [%]", baseline: 2.78, value: 8.33}
-    - {label: "Standard O1 Pass@1 (N=72) [%]", baseline: 44.44, value: 49.07}
-    - {label: "Standard O2 Pass@1 (N=72) [%]", baseline: 38.43, value: 40.28}
-    - {label: "Standard O3 Pass@1 (N=72) [%]", baseline: 37.50, value: 41.20}
-    - {label: "Hard SIMD Vectorized Pass@1 (N=6) [%]", baseline: 5.56, value: 33.33}
-    - {label: "Standard array_pointer Pass@1 (N=36) [%]", baseline: 41.67, value: 37.96}
-    - {label: "Standard state_machine Pass@1 (N=36) [%]", baseline: 29.63, value: 26.85}
-    - {label: "Macro Zero-Warning Rate [%]", baseline: 55.63, value: 56.10}
-    - {label: "Standard Zero-Warning Rate [%]", baseline: 77.93, value: 77.47}
-    - {label: "Hard Zero-Warning Rate [%]", baseline: 33.33, value: 34.72}
-    - {label: "Combined Micro Mean Reward [0..1]", baseline: 0.7315, value: 0.7410}
-    - {label: "Standard Mean Reward [0..1]", baseline: 0.7572, value: 0.7709}
-    - {label: "Hard Mean Reward [0..1]", baseline: 0.5007, value: 0.4715}
-    - {label: "Macro Mean Reward [0..1]", baseline: 0.6289, value: 0.6212}
-    - {label: "Standard Compile Rate (trade-off) [%]", baseline: 95.52, value: 93.67}
-    - {label: "Hard Compile Rate (trade-off) [%]", baseline: 77.78, value: 69.44}
-    - {label: "Combined Micro Compile Rate (trade-off) [%]", baseline: 93.75, value: 91.25}
-    - {label: "Truncation Rate (all suites) [%]", baseline: 0.0, value: 0.0}
+    - {label: "Macro Suite Pass@1 (0.5 * Standard + 0.5 * Hard) [%]", baseline: 26.93, value: 28.55}
+    - {label: "Combined Micro Pass@1 (N=240) [%]", baseline: 38.47, value: 43.61}
+    - {label: "Standard Pass@1 (N=216) [%]", baseline: 41.36, value: 47.38}
+    - {label: "Hard Pass@1 (N=24, trade-off) [%]", baseline: 12.50, value: 9.72}
+    - {label: "Macro Perfect Clean Pass@1 (reward=1.0, 0-warn, Ghidra-clean) [%]", baseline: 26.00, value: 27.31}
+    - {label: "Combined Micro Perfect Clean Pass@1 (N=240) [%]", baseline: 36.81, value: 42.50}
+    - {label: "Standard Perfect Clean Pass@1 (N=216) [%]", baseline: 39.51, value: 46.30}
+    - {label: "Hard Perfect Clean Pass@1 (N=24, trade-off) [%]", baseline: 12.50, value: 8.33}
+    - {label: "Standard O1 Pass@1 (N=72) [%]", baseline: 46.76, value: 55.09}
+    - {label: "Standard O2 Pass@1 (N=72) [%]", baseline: 38.89, value: 44.91}
+    - {label: "Standard O3 Pass@1 (N=72) [%]", baseline: 38.43, value: 42.13}
+    - {label: "Standard array_pointer Pass@1 (N=36) [%]", baseline: 36.11, value: 51.85}
+    - {label: "Standard struct_layout Pass@1 (N=36) [%]", baseline: 51.85, value: 62.96}
+    - {label: "Standard control_arithmetic Pass@1 (N=36) [%]", baseline: 37.04, value: 45.37}
+    - {label: "Standard state_machine Pass@1 (N=36) [%]", baseline: 23.15, value: 28.70}
+    - {label: "Standard hash_checksum Pass@1 (N=36) [%]", baseline: 38.89, value: 41.67}
+    - {label: "Standard bitwise Pass@1 (N=36, trade-off) [%]", baseline: 61.11, value: 53.70}
+    - {label: "Hard jumptable_fsm Pass@1 (N=6) [%]", baseline: 0.00, value: 5.56}
+    - {label: "Hard simd_vectorized Pass@1 (N=6, trade-off) [%]", baseline: 27.78, value: 22.22}
+    - {label: "Hard multi_func_tu Pass@1 (N=6, trade-off) [%]", baseline: 22.22, value: 11.11}
+    - {label: "Hard struct_layout Pass@1 (N=6) [%]", baseline: 0.00, value: 0.00}
+    - {label: "Macro Zero-Warning Rate [%]", baseline: 64.27, value: 65.12}
+    - {label: "Standard Zero-Warning Rate [%]", baseline: 86.88, value: 88.58}
+    - {label: "Hard Zero-Warning Rate [%]", baseline: 41.67, value: 41.67}
+    - {label: "Combined Micro Zero-Warning Rate [%]", baseline: 82.36, value: 83.89}
+    - {label: "Combined Micro Mean Reward [0..1]", baseline: 0.7800, value: 0.7888}
+    - {label: "Standard Mean Reward [0..1]", baseline: 0.8075, value: 0.8208}
+    - {label: "Hard Mean Reward (trade-off) [0..1]", baseline: 0.5326, value: 0.5007}
+    - {label: "Macro Mean Reward (trade-off) [0..1]", baseline: 0.6701, value: 0.6608}
+    - {label: "Standard Compile Rate (trade-off) [%]", baseline: 98.30, value: 97.07}
+    - {label: "Hard Compile Rate (trade-off) [%]", baseline: 83.33, value: 80.56}
+    - {label: "Combined Micro Compile Rate (trade-off) [%]", baseline: 96.81, value: 95.42}
+    - {label: "Macro Compile Rate (trade-off) [%]", baseline: 90.82, value: 88.81}
+    - {label: "Truncation Rate (all suites) [%]", baseline: 0.00, value: 0.00}
+    - {label: "Causal BF16 Merge Ablation (Modal 1xH200 c=96 3-repeat): ckpt-358 Simple BF16 vs Parallel GPTQ BF16 Macro Pass@1 [%]", baseline: 26.00, value: 31.02}
+    - {label: "Modal 1xH200 c=96 3-repeat Base Thinking-ON vs Revenant-E4B-Thinking Macro Pass@1 [%]", baseline: 27.08, value: 31.02}
+    - {label: "Thinking-OFF Companion (johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged, HF 1xH200 c=32 3-repeat) Macro Pass@1 [%]", baseline: 21.45, value: 26.62}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -79,17 +92,18 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: "johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged"
-  recipe: "projects/gemma_decompile/configs/halo/offline_grpo_v2_gemma4_e4b_lora.yaml"
-  command: "halo launch grpo/offline projects/gemma_decompile/configs/halo/offline_grpo_v2_gemma4_e4b_lora.yaml -- --model_name_or_path=google/gemma-4-E4B-it --output_dir=/outputs/checkpoints/offline-grpo-v2-gemma4-e4b-lora --report_to=none --overwrite_output_dir=true"
+  checkpoint: "johmaru/revenant-e4b-thinking"
+  recipe: "projects/gemma_decompile/configs/halo/offline_grpo_v45_curated_e4b_lora.yaml"
+  command: "halo launch grpo/offline projects/gemma_decompile/configs/halo/offline_grpo_v45_curated_e4b_lora.yaml -- --model_name_or_path=google/gemma-4-E4B-it --output_dir=/outputs/checkpoints/offline-grpo-v45-curated-e4b-lora --report_to=none --overwrite_output_dir=true"
   dataset: "johmaru/gemma-decompile-halo"
-  dataset_code: "projects/gemma_decompile/scripts/train_prep/build_halo_datasets.py"
+  dataset_code: "projects/gemma_decompile/scripts/train_prep/build_v45_curated_dataset.py"
   generated_with:
-    - "HuggingFace Jobs (vLLM): google/gemma-4-E4B-it (on-policy K=6 rollouts for offline_grpo_v2)"
-    - "Vertex AI MaaS: google/gemma-4-26b-a4b-it-maas (synthetic C11 task corpus and SFT ablation)"
-    - "Local llama.cpp: Gemma-4-31B-it-QAT-Q4_0-MTP (synthetic C11 task corpus and SFT ablation)"
-    - "HuggingFace Jobs (vLLM): google/gemma-4-26B-A4B-it (cross-scale K=6 rollout ablation)"
-  eval_command: "python projects/gemma_decompile/scripts/eval_baseline/eval_submission.py --model johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged --eval-dataset johmaru/gemma-decompile-eval --seeds 42,43,44 --output-dir /tmp/halo_decompile_eval"
+    - "HuggingFace Jobs (vLLM): google/gemma-4-E4B-it (Thinking-ON K=6 & K=16 on-policy rollouts for offline_grpo_thinking_on_v4_5, plus Thinking-OFF K=6 rollouts)"
+    - "Modal (4x H200 vLLM): johmaru/revenant-e4b-thinking (Phase-1 v4 Round-2 K=6 on-policy rollout ablation)"
+    - "Vertex AI MaaS: google/gemma-4-26b-a4b-it-maas (synthetic C11 task corpus and Stage-1 SFT ablation)"
+    - "Local llama.cpp: Gemma-4-31B-it-QAT-Q4_0-MTP (synthetic C11 task corpus and Stage-1 SFT ablation)"
+    - "HuggingFace Jobs (vLLM): google/gemma-4-26B-A4B-it (cross-scale 26B MoE K=6 rollout ablation)"
+  eval_command: "python projects/gemma_decompile/scripts/eval_baseline/eval_submission.py --thinking-on --model johmaru/revenant-e4b-thinking --eval-dataset johmaru/gemma-decompile-eval --seeds 42,43,44 --concurrency 96 --output-dir /tmp/halo_decompile_eval"
   eval_data: "johmaru/gemma-decompile-eval"
   post: ""
 
@@ -97,8 +111,8 @@ finetune:
 # 6. Best-use tracks                                                               (anything in partner_tracks)
 # ------------------------------------------------------------------------------------------------------------
 partner:
-  used: ""
-  url: ""
+  used: "Modal (App ID ap-7U17uPFiVMN768dRK8RPSR, Workspace johmaru, Volume v2 halo-revenant-vol, 7.56 completed H200 GPU-hours / ~$36.4 of $200 credits across 20 containerized H200 runs on public.ecr.aws/whitecircle/halo:hopper-1.3.0 and :vllm-0.32.0-1.3.0): trained the winning Revenant-E4B-Thinking LoRA checkpoint (Arm A v4.5-curated, checkpoint-358, 4004.9s) alongside Arm B Round-2 GRPO (4172.8s) in parallel, ran 4x H200 sharded on-policy K=6 rollout collection (5,526 trajectories in 29 min), screened 16 LoRA checkpoints with BF16 sub-ULP forensics, executed single-pass Activation-Aware Parallel GPTQ Cholesky BF16 merging (284.2s), and ran 7-way parallel 3-repeat causal BF16 vs GPTQ evaluations."
+  url: "https://huggingface.co/spaces/johmaru/halo-gemma4-decompile-writeup"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -116,15 +130,22 @@ builds_on:
   - "LLVM Clang 18 / GNU GCC (Apache-2.0-with-LLVM-exception / GPL-3.0) — C11 execution verifier"
 writeup: "https://huggingface.co/spaces/johmaru/halo-gemma4-decompile-writeup"
 artifacts:
+  - "projects/gemma_decompile/reports/submission/revenant_final_official_3repeat.json"
+  - "projects/gemma_decompile/reports/submission/revenant_final_official_3repeat.md"
+  - "projects/gemma_decompile/reports/submission/revenant_final_official_breakdown.json"
+  - "projects/gemma_decompile/reports/submission/modal_arm_a_v45_gptq_merge.json"
+  - "projects/gemma_decompile/reports/submission/modal_arm_ab_4way_3repeat.json"
+  - "projects/gemma_decompile/reports/submission/modal_final_3way_evals.json"
+  - "projects/gemma_decompile/reports/submission/modal_jobs_telemetry.jsonl"
   - "projects/gemma_decompile/reports/submission/e4b_3repeat_summary.json"
-  - "projects/gemma_decompile/reports/submission/e4b_3repeat_summary.md"
-  - "projects/gemma_decompile/reports/submission/e4b_3repeat_breakdown.json"
 agents:
   - {name: "Antigravity", model: "Gemini (coding agent)"}
   - {name: "Google Gemini", model: "Gemini (experiment design and review)"}
-notes: "Training ran on 1x H200 (HF Job 6b18bf5d6c85904311530d9b, 277 steps, offline_grpo_v2 config: 369 train / 52 test mixed groups) followed by FP32-accumulated streaming LoRA merge at half-scale alpha=64/r=64 (HF Job 6b18eb316c85904311535fd2, merge_sft_lora.py --lora-alpha-scale 0.5). Same-job 3-repeat evaluation ran on 1x H200 (HF Job 6b198c0627757469b97018c5, 25.8 min total; ~11.5 min per model). eval_submission.py auto-selects vLLM when present and falls back zero-install to transformers + halo_compat + preinstalled gcc on public.ecr.aws/whitecircle/halo:hopper-1.3.0."
-limitations: "Strict-pass gating trades raw compile rate (-1.85 pp Standard, -8.33 pp Hard) for execution-verified Pass@1 gains; Standard array_pointer (-3.70 pp) and state_machine (-2.78 pp) regress slightly, and hard_jumptable_fsm / hard_struct_layout remain at 0.00% for E4B. Hard Compile Rate shows +/-16.84% std across 3 vLLM repeats due to FA4 BF16 continuous-batching 1-ULP CoT branching on 24 complex tasks (0 verifier race bugs confirmed). Evaluated on synthetic x86-64 System V C11 functions rather than full stripped binaries. Cross-scale 26B-A4B MoE experiments (Offline GRPO v2 and purified On-Policy RFT) did not surpass Base 26B-A4B (74.07%) due to DAPO negative-length asymmetry and sparse router churn, documented in the writeup."
+notes: "Winning checkpoint johmaru/revenant-e4b-thinking was trained on Modal 1x H200 (App ap-7U17uPFiVMN768dRK8RPSR, 358 steps, 4004.9s, offline_grpo_v45_curated_e4b_lora.yaml on johmaru/gemma-decompile-halo:offline_grpo_thinking_on_v4_5: 529 train / 68 test groups), merged into pure standard BF16 via single-pass Parallel GPTQ Cholesky error diffusion (merge_lora_gptq_bf16.py --mode parallel --weight-scale 1.0 --blocksize 128 --damp-percent 0.01 --calib-samples 64 --max-calib-tokens 4096, 258/258 tensors, reducing Hessian proxy loss by 88.22% and 42-layer logit L2 by 34.57%), and verified in a single official HF Jobs 1x H200 6-repeat run (HF Job 6b1d18efcc12545d656510b0, 1502s = 25.03 min total). Companion fast Thinking-OFF model johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged (21.45% -> 26.62% Macro Pass@1) is also preserved publicly. eval_submission.py auto-selects vLLM when present and falls back zero-install to transformers + halo_compat + preinstalled gcc on public.ecr.aws/whitecircle/halo:hopper-1.3.0."
+limitations: "While Standard Pass@1 (+6.02 pp: 41.36% -> 47.38%) and Combined Micro Pass@1 (+5.14 pp: 38.47% -> 43.61%) improve across every optimization level (+8.33 pp -O1, +6.02 pp -O2, +3.70 pp -O3; wins 3/3 seeds, peaking at 50.46% on seed 44) and 5 of 6 categories (array_pointer +15.74 pp, struct_layout +11.11 pp, control_arithmetic +8.33 pp, state_machine +5.55 pp, hash_checksum +2.78 pp) and unlock hard_jumptable_fsm (0.00% -> 5.56%), standard:bitwise (-7.41 pp), raw compile rate (-1.23 pp Standard, -2.77 pp Hard), and Hard aggregate Pass@1 on HF H200 (12.50% -> 9.72%, vs 11.11% -> 13.89% on Modal H200 due to FA4 BF16 continuous-batching 1-ULP variance on 24 complex tasks) show trade-offs; hard_struct_layout stays at 0.00%. Applying a second pass of GPTQ error diffusion on top of an already-GPTQ-merged BF16 base (Round-2 Arm B) degrades 42-layer logit L2 (+16.55%) compared to single-pass GPTQ from fresh base (-34.57%). Cross-scale 26B-A4B MoE experiments (74.07% Base) encountered DAPO negative-length asymmetry and sparse router churn, documented in the writeup."
 extra:
   model: "google/gemma-4-E4B-it"
+  companion_model: "johmaru/gemma4-e4b-decompile-grpo-v2-a05-merged"
   scale_model: "google/gemma-4-26B-A4B-it"
+  modal_app_id: "ap-7U17uPFiVMN768dRK8RPSR"
   eval_image: "public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0"
